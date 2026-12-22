@@ -27,8 +27,8 @@ if [[ "$actual" != "$PARTITIONS" ]]; then
     exit 1
 fi
 
-# Events are kept for ever: an index is rebuilt by replaying the whole topic, so
-# an expired event would be a missing change.
+# Events are kept for ever: an indexer without offsets fills its index by
+# replaying the whole topic, so an expired event would be a missing change.
 kafka_configs --alter --topic "$TOPIC" --add-config retention.ms=-1
 
 # A dead letter is a whole event plus headers, so it may be larger than the

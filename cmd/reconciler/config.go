@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/reconcile"
@@ -36,9 +35,9 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	fs.StringVar(&c.Group, "group", "", "consumer group of the index's indexer (default indexer-<index>)")
 	fs.StringVar(&c.Slot, "slot", pipeline.Slot, "Debezium's replication slot")
 	fs.BoolVar(&c.Repair, "repair", false, "repair the differences found; without it nothing is changed")
-	fs.IntVar(&c.PageSize, "page-size", 500, "rows or documents read at once")
-	fs.DurationVar(&c.SettleTimeout, "settle-timeout", 30*time.Second, "give up when the pipeline makes no progress for this long")
-	fs.DurationVar(&c.Grace, "grace", 2*time.Second, "how long the topic must be quiet before Debezium counts as idle")
+	fs.IntVar(&c.PageSize, "page-size", reconcile.PageSize, "rows or documents read at once")
+	fs.DurationVar(&c.SettleTimeout, "settle-timeout", reconcile.SettleTimeout, "give up when the pipeline makes no progress for this long")
+	fs.DurationVar(&c.Grace, "grace", reconcile.Grace, "how long the topic must be quiet before Debezium counts as idle")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}

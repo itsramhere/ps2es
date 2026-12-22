@@ -35,7 +35,7 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic to read")
 	fs.StringVar(&c.dlq, "dlq", "", "dead-letter topic (default <topic>.dlq)")
 	fs.StringVar(&c.index, "index", pipeline.Index, "index to write, created if absent")
-	fs.StringVar(&c.alias, "alias", "products_read", "read alias, created if absent")
+	fs.StringVar(&c.alias, "alias", pipeline.Alias, "read alias, created if absent")
 	fs.StringVar(&c.group, "group", "", "consumer group (default indexer-<index>, so that each index has its own offsets)")
 	fs.IntVar(&c.batchRecords, "batch-records", 1000, "most events per batch")
 	fs.IntVar(&c.batchBytes, "batch-bytes", 5<<20, "most bytes per bulk request")

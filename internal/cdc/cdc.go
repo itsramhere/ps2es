@@ -38,9 +38,10 @@ type Change struct {
 	Row     *Row  // nil if the row was deleted
 }
 
-// snapshotVersion is lower than any LSN, so a live change always beats a
-// snapshot row, whichever arrives first.
-const snapshotVersion = 1
+// SnapshotVersion is the version of a row that was read from the table and not
+// from a change. It is lower than any LSN, so a live change always beats such a
+// row, whichever arrives first.
+const SnapshotVersion = 1
 
 // unavailable is what Debezium sends in place of an unchanged TOASTed value
 // that Postgres did not log.
@@ -105,11 +106,11 @@ func parse(key, value []byte) (Change, error) {
 	return c, nil
 }
 
-// version is the only place that decides how changes are ordered.
+// version decides how changes are ordered.
 func version(op string, lsn int64) (int64, error) {
 	switch op {
 	case "r":
-		return snapshotVersion, nil
+		return SnapshotVersion, nil
 	case "c", "u", "d":
 		if lsn <= 0 {
 			return 0, fmt.Errorf("op %q has source.lsn %d, want a positive one", op, lsn)

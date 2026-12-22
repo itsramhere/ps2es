@@ -11,10 +11,10 @@ export DATABASE_URL KAFKA_BROKERS ELASTICSEARCH_URL
 
 COMPOSE := docker compose -f deploy/docker-compose.yml
 
-# Extra flags for load, index or reconcile, e.g. make load ARGS="-rate 500 -duration 1m"
+# Extra flags for load, index, reconcile or reindex, e.g. make load ARGS="-rate 500 -duration 1m"
 ARGS ?=
 
-.PHONY: up down clean load index reconcile test smoke integration
+.PHONY: up down clean load index reconcile reindex test smoke integration
 
 up: ## Start the stack and wait until the connector is streaming
 	$(COMPOSE) up -d --wait --wait-timeout 300
@@ -35,11 +35,14 @@ index: ## Run the indexer until interrupted
 reconcile: ## Compare Elasticsearch with Postgres; ARGS="-repair" also repairs
 	go run ./cmd/reconciler $(ARGS)
 
+reindex: ## Build or switch to another index, e.g. ARGS="build -index products_v2"
+	go run ./cmd/reindexer $(ARGS)
+
 test: ## Unit tests (no stack needed)
 	go test ./...
 
 smoke: ## End-to-end check against the running stack
 	go test -tags smoke -count=1 -v ./test
 
-integration: ## Indexer and reconciler tests against the running stack
+integration: ## Indexer, reconciler and reindexer tests against the running stack
 	go test -tags integration -count=1 -v ./test

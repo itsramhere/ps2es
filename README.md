@@ -7,12 +7,13 @@ change data capture:
 loadgen -> Postgres -> Debezium -> Kafka -> indexer -> Elasticsearch
               ^                                             ^
               +----------------- reconciler ----------------+
+              +----------------- reindexer -----------------+
 ```
 
-**Status: phase 3.** Changes reach Elasticsearch, and crashes, duplicates and
+**Status: phase 4.** Changes reach Elasticsearch, and crashes, duplicates and
 replays do not corrupt it. A reconciler proves that the two stores match and
-repairs the index where they do not. Still to come: reindexing without downtime,
-and metrics.
+repairs the index where they do not. A reindexer replaces the index, for example
+to change its mapping, while reads and writes continue. Still to come: metrics.
 
 ## Prerequisites
 
@@ -30,7 +31,7 @@ make index   # run the indexer until Ctrl-C (use a second terminal for the rest)
 make load    # generate traffic (30s by default)
 make reconcile   # compare Elasticsearch with Postgres
 make test    # unit tests
-make integration   # indexer and reconciler tests against the running stack, about 90 seconds
+make integration   # tests of the programs against the running stack, about 2 minutes
 make down    # stop, keep data
 make clean   # stop, delete data
 ```
@@ -76,12 +77,16 @@ For example, `make up POSTGRES_PORT=15432`. Pass the same value to later targets
 cmd/indexer/         Kafka to Elasticsearch
 cmd/loadgen/         load generator
 cmd/reconciler/      compares Elasticsearch with Postgres and repairs it
+cmd/reindexer/       builds another index and moves the read alias to it
 internal/cdc/        change event parsing and the version rule
 internal/transform/  the search document and its index mapping
 internal/esbulk/     versioned bulk writes with retries
-internal/pipeline/   defaults and offset lookup shared by the commands
+internal/esindex/    index creation and the read alias
+internal/pipeline/   defaults and Kafka lookups shared by the commands
+internal/products/   reading the products table
 internal/reconcile/  finding, confirming and repairing differences
 deploy/              Compose file, connector config, topic and connector setup
+deploy/mappings/     an example of a changed index mapping
 migrations/          Postgres schema, applied when the database is first created
 test/                tests against the stack (build tags "smoke", "integration")
 ```
@@ -98,9 +103,11 @@ Topic `cdc.public.products`, 6 partitions. The key is `{"id": N}`, so all change
 to one row share a partition and stay in order. Do not change the partition count
 on a topic that holds data.
 
-The topic keeps every event for ever (`retention.ms=-1`). An index is rebuilt by
-replaying the whole topic, so an expired event would be a missing change. The
-cost is disk space that only `make clean` gives back.
+The topic keeps every event for ever (`retention.ms=-1`). An indexer whose group
+has no offsets fills its index by replaying the whole topic, so an expired event
+would be a missing change. The cost is disk space that only `make clean` gives
+back. An index that [the reindexer](#reindexing) builds comes from Postgres and
+needs only the events since its build began.
 
 Each value is the full Debezium envelope as JSON without the embedded schema:
 `op` (`c`, `u`, `d`, or `r` for snapshot rows), `before`, `after`, `source`
@@ -144,7 +151,8 @@ therefore repeats events but never skips one.
 
 **Versions.** Each document has the external version of the change that wrote it:
 the Postgres log position (`source.lsn`), or 1 for a snapshot row, so any live
-change beats a snapshot. Elasticsearch refuses a version that is not higher than
+change beats a snapshot. The reindexer writes the rows it copies as version 1
+too. Elasticsearch refuses a version that is not higher than
 the one it holds. That 409 counts as success, and it is what makes repeated and
 reordered events harmless. Log positions are only comparable within one Postgres
 cluster: after moving to a new one, build a new index.
@@ -170,13 +178,17 @@ microseconds in `_source` but sort by millisecond. `attributes` must be a JSON
 object.
 
 It adds the alias `products_read`, which filters out deleted documents, only if no
-such alias exists, and never moves it. Read through the alias. Elasticsearch does
-not create `products*` indices on its own (`action.auto_create_index`).
+such alias exists, and never moves it. Only [`reindexer switch`](#reindexing)
+does. Read through the alias. Elasticsearch does not create `products*` indices on
+its own (`action.auto_create_index`).
 
-The consumer group is `indexer-<index>`, so every index has its own offsets and a
-new one is filled from the start of the topic. If the index is missing but its
-group has offsets, the indexer refuses to start, because it would skip the events
-already consumed. To rebuild the index, stop its indexers and delete the group:
+The consumer group is `indexer-<index>`, so every index has its own offsets. A
+group without offsets starts at the beginning of the topic. If the index is
+missing but its group has offsets, the indexer refuses to start, because it would
+skip the events already consumed.
+
+To rebuild an index that searches still use, [build another one](#reindexing). To
+refill a lost one by replaying the topic, stop its indexers and delete the group:
 
 ```sh
 docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
@@ -227,7 +239,7 @@ result: differences remain
 | `stale` | the document's content differs from the row | touches the row |
 | `orphan` | a live document has no row | writes a tombstone |
 | `foreign-id` | the pipeline cannot have written this `_id`, for example `abc` | none: delete it by hand |
-| `version-ahead` | the document's version is higher than the current log position, so no change can overwrite it | none: rebuild the index |
+| `version-ahead` | the document's version is higher than the current log position, so no change can overwrite it | none: [build another index](#reindexing) |
 
 | Exit code | Meaning |
 |---|---|
@@ -286,3 +298,171 @@ as `unrepaired`. The usual cause is a row that cannot be indexed: look for it in
   again.
 - `-group` must be the group that fills the index. With another one, the check
   waits for the wrong indexer.
+
+## Reindexing
+
+The mapping of an existing field cannot be changed in place. The reindexer builds
+a second index beside the first, and then moves the alias. Searches and writes go
+on all the time.
+
+```sh
+make reindex ARGS="build -index products_v2"    # create the index and copy every row into it
+make reindex ARGS="switch -index products_v2"   # check the index, then point the alias to it
+go run ./cmd/reindexer build -h
+```
+
+### Change the mapping
+
+This changes how Elasticsearch indexes the documents, not the documents
+themselves. The example, `deploy/mappings/name-prefix.json`, adds the sub-field
+`name.prefix`, which finds a product by the first letters of a word in its name.
+The indexer of `products_v1` runs in a terminal of its own (`make index`), and
+keeps running until the last step.
+
+1. Write the new index body to a file. Start from a copy of
+   `internal/transform/index.json` and keep every field, `deleted` included.
+
+2. Build the new index:
+
+   ```sh
+   make reindex ARGS="build -index products_v2 -mapping deploy/mappings/name-prefix.json"
+   ```
+
+   If the build stops for any reason, run the same command again.
+
+3. Start an indexer for the new index in another terminal, and leave it running.
+   Do not start it before the build has created the index: the indexer would
+   create it with the built-in mapping.
+
+   ```sh
+   make index ARGS="-index products_v2"
+   ```
+
+4. Move the alias once that indexer has printed `indexing ... as group
+   indexer-products_v2`:
+
+   ```sh
+   make reindex ARGS="switch -index products_v2"
+   ```
+
+5. Use the new mapping through the alias:
+
+   ```sh
+   curl -s 'localhost:9200/products_read/_search?q=name.prefix:lam&size=3' | jq '.hits.hits[]._source.name'
+   ```
+
+6. If something is wrong, go back. `products_v1` is up to date, because its
+   indexer never stopped. The same checks run on it.
+
+   ```sh
+   make reindex ARGS="switch -index products_v1"
+   ```
+
+   Run step 4 again to return to the new index.
+
+7. Retire the old index when you no longer need a way back. Nothing does this for
+   you. Stop the indexer of `products_v1` with Ctrl-C, and check that the alias
+   points only to `products_v2`:
+
+   ```sh
+   curl -s localhost:9200/_alias/products_read | jq keys
+   ```
+
+   Then delete the index, and after it the group:
+
+   ```sh
+   curl -s -X DELETE localhost:9200/products_v1
+   docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+     --bootstrap-server localhost:19092 --delete --group indexer-products_v1
+   ```
+
+`make index` and `make reconcile` still default to `products_v1`. From now on pass
+`-index products_v2`, or change `Index` in `internal/pipeline/pipeline.go`. Also
+copy the new mapping to `internal/transform/index.json`, which every later index
+is created from. This does not affect indices that exist.
+
+### Change the document
+
+A change to `transform.Document`, such as a new field, needs two versions of the
+programs. The old one keeps feeding the old index while the new one fills the new
+index. The steps are the same except for these:
+
+- Before you change the code, build the old programs:
+
+  ```sh
+  go build -o ../old/ ./cmd/indexer ./cmd/reindexer ./cmd/reconciler
+  ```
+
+  Restart the indexer of `products_v1` as `../old/indexer`. Never run the new
+  version on that index. It would stop at the strict mapping, or fill the index
+  with documents of the new form.
+- Change `internal/transform/index.json` together with `transform.Document`, and
+  build without `-mapping`.
+- Go back with `../old/reindexer switch -index products_v1`. The check compares an
+  index with the documents that its own version builds, so the new version finds
+  every old document stale and refuses.
+
+### What the switch checks
+
+`switch` refuses if
+
+- the index does not exist,
+- no indexer is running in the index's consumer group, or
+- a check by the [reconciler](#reconciler) finds a difference or cannot decide.
+
+Rows that the check reports as `unsettled` do not count. They changed during the
+check, so another event will write their whole document.
+
+A row that cannot be indexed is `missing` in every index and blocks the switch.
+Correct the row in Postgres, or use `-force`. To repair other differences, run
+`make reconcile ARGS="-index products_v2 -repair"`.
+
+`-force` skips the last two checks and needs only Elasticsearch, so it also works
+while Postgres or Kafka is down. Searches may then miss products until the
+index's indexer has caught up.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | done, or the alias already pointed there |
+| 1 | refused or failed; the message says which |
+| 2 | wrong flags |
+| 3 | the index is built, but some rows cannot be indexed; the output counts them and lists up to 10 |
+
+As with the reconciler, `go run` and `make` replace these codes with their own.
+
+### Why no change is lost
+
+`build` works in this order:
+
+1. Read the end of the change topic.
+2. Create the index.
+3. Commit that end as the start of the group `indexer-<index>`.
+4. Read the rows from Postgres page by page and write them as version 1.
+
+A change before the noted end was committed before the rows are read, so the rows
+contain it. The new indexer reads every later change. Many changes are covered
+twice, and there the version decides: an event is always newer than a copied row,
+whichever arrives first, so a copy never undoes an update or a delete. A
+transaction that is still open while its row is read also wins later. It would
+not if the copy carried the current log position.
+
+A build that stopped starts again from the first row. It keeps the offsets of the
+group: moving them forward would skip the changes to rows that the first attempt
+had copied. If the index holds documents but its group has no offsets, for example
+because Kafka expired them after a week without an indexer, `build` refuses. Delete
+the index and build again.
+
+The alias moves in one request, which removes it from every other index and adds
+it to the new one. Elasticsearch applies both at once.
+
+### Limits
+
+- `build` copies the whole table, and `switch` compares the whole table.
+- Both indices exist at the same time, so they need disk space for both, and two
+  indexers read every change.
+- `-dsn` must name the primary. A replica that lags behind could miss changes that
+  the topic already holds.
+- `build` keeps an index that already exists as it is, and ignores `-mapping`
+  then. To correct a mapping, delete the new index and build again.
+- While the alias points to the new index, an index that nobody feeds is not a way
+  back. Keep the old indexer running.

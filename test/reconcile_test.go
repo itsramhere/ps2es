@@ -229,10 +229,11 @@ func ids(ids ...int64) []string {
 	return s
 }
 
-// TestReconcile uses the real change topic, beside other tests that write to
-// the table. Its steps share one index, because filling one takes a while.
+// TestReconcile must not run beside anything else that writes to the table: a
+// row that changes all the time is unsettled, and most steps expect a verdict.
+// The step under load makes its own changes. The steps share one index, because
+// filling one takes a while.
 func TestReconcile(t *testing.T) {
-	t.Parallel()
 	tg := newTarget(t, topic)
 	c := newCatalogue(t, tg)
 	healthy := []int64{c.add(), c.add()}

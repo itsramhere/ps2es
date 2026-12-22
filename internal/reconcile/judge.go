@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+
+	"elastic-proj/internal/products"
 )
 
 // Class says how a document relates to its row.
@@ -27,14 +29,6 @@ var classNames = [...]string{
 
 func (c Class) String() string { return classNames[c] }
 
-// row is one version of a products row. The zero row is an absent one:
-// Postgres never uses 0 as a transaction id.
-type row struct {
-	id   int64
-	xmin uint32 // the transaction that wrote this version
-	want []byte // the document it should have, nil if it cannot have one
-}
-
 // document is what the index holds under one _id.
 type document struct {
 	found   bool
@@ -44,7 +38,7 @@ type document struct {
 
 // compare returns InSync or the kind of difference, and for a stale document
 // the names of the fields that differ.
-func compare(r row, d document) (Class, []string, error) {
+func compare(r products.Row, d document) (Class, []string, error) {
 	var got map[string]any
 	if d.found {
 		var err error
@@ -54,18 +48,18 @@ func compare(r row, d document) (Class, []string, error) {
 	}
 	live := d.found && got["deleted"] != true
 	switch {
-	case r.xmin == 0 && live:
+	case r.Xmin == 0 && live:
 		return Orphan, nil, nil
-	case r.xmin == 0:
+	case r.Xmin == 0:
 		return InSync, nil, nil
 	case !d.found:
 		return Missing, nil, nil
 	case !live:
 		return Tombstoned, nil, nil
-	case r.want == nil:
+	case r.Document == nil:
 		return Stale, nil, nil
 	}
-	want, err := decode(r.want)
+	want, err := decode(r.Document)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -101,7 +95,7 @@ type observation struct {
 	before  uint32 // the row's xmin, 0 if absent
 	settled int64  // log position by which every earlier change is in the index
 	doc     document
-	row     row
+	row     products.Row
 	now     int64 // log position after reading doc
 }
 
@@ -118,7 +112,7 @@ func judge(o observation) (Class, []string, error) {
 	}
 	// The version matters when the row is absent both times: it may have been
 	// inserted and deleted in between.
-	if o.before != o.row.xmin || o.doc.version > o.settled {
+	if o.before != o.row.Xmin || o.doc.version > o.settled {
 		return Unsettled, nil, nil
 	}
 	return class, fields, nil

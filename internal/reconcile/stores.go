@@ -5,72 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
-
-	"elastic-proj/internal/cdc"
-	"elastic-proj/internal/transform"
 )
 
 // answerTimeout bounds one Elasticsearch call with its retries. It is longer
 // than the minute Elasticsearch itself waits for an unavailable shard.
 const answerTimeout = 2 * time.Minute
-
-// currency has no cast: one to text would drop the padding of char(3), which
-// change events and so documents keep.
-const selectRows = `
-	SELECT xmin, id, sku, name, description, category, brand, price::text, currency,
-	       stock, attributes::text, active, created_at, updated_at
-	FROM products `
-
-func (r *reconciler) queryRows(ctx context.Context, where string, args ...any) ([]row, error) {
-	rows, err := r.db.Query(ctx, selectRows+where, args...)
-	if err != nil {
-		return nil, fmt.Errorf("read rows: %w", err)
-	}
-	found, err := pgx.CollectRows(rows, func(rows pgx.CollectableRow) (row, error) {
-		var xmin uint32
-		var p cdc.Row
-		var created, updated pgtype.Timestamptz
-		err := rows.Scan(&xmin, &p.ID, &p.SKU, &p.Name, &p.Description, &p.Category, &p.Brand, &p.Price, &p.Currency,
-			&p.Stock, &p.Attributes, &p.Active, &created, &updated)
-		if err != nil {
-			return row{}, err
-		}
-		result := row{id: p.ID, xmin: xmin}
-		if created.InfinityModifier != pgtype.Finite || updated.InfinityModifier != pgtype.Finite {
-			return result, nil
-		}
-		p.CreatedAt, p.UpdatedAt = created.Time, updated.Time
-		if want, err := transform.Document(p); err == nil {
-			result.want = want
-		}
-		return result, nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("read rows: %w", err)
-	}
-	return found, nil
-}
-
-// rowsByID leaves out ids that have no row.
-func (r *reconciler) rowsByID(ctx context.Context, ids []int64) (map[int64]row, error) {
-	found, err := r.queryRows(ctx, `WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return nil, err
-	}
-	byID := make(map[int64]row, len(found))
-	for _, row := range found {
-		byID[row.id] = row
-	}
-	return byID, nil
-}
 
 // addXmins records the xmin of each row that exists.
 func (r *reconciler) addXmins(ctx context.Context, ids []int64, xmins map[int64]uint32) error {
@@ -172,23 +117,6 @@ func (r *reconciler) documents(ctx context.Context, ids []int64) (map[int64]docu
 		}
 	}
 	return docs, nil
-}
-
-// eachPageOfRows calls visit with all rows in primary key order.
-func (r *reconciler) eachPageOfRows(ctx context.Context, visit func([]row) error) error {
-	for first := int64(math.MinInt64); ; {
-		page, err := r.queryRows(ctx, `WHERE id >= $1 ORDER BY id LIMIT $2`, first, r.cfg.PageSize)
-		if err != nil {
-			return err
-		}
-		if err := visit(page); err != nil {
-			return err
-		}
-		if len(page) < r.cfg.PageSize || page[len(page)-1].id == math.MaxInt64 {
-			return nil
-		}
-		first = page[len(page)-1].id + 1
-	}
 }
 
 // eachPageOfLiveIDs calls visit with the _id of every document that is not a

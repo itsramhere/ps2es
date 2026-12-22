@@ -9,6 +9,7 @@ import (
 	"net/url"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 )
 
 // Defaults for the local stack.
@@ -18,6 +19,7 @@ const (
 	ElasticsearchURL = "http://127.0.0.1:9200"
 	Topic            = "cdc.public.products"
 	Index            = "products_v1"
+	Alias            = "products_read"
 	Slot             = "debezium_products"
 )
 
@@ -65,4 +67,36 @@ func Committed(ctx context.Context, admin *kadm.Client, group, topic string) (ma
 		}
 	}
 	return committed, nil
+}
+
+// EndOffsets returns the offset after the last event in each partition of topic.
+func EndOffsets(ctx context.Context, admin *kadm.Client, topic string) (map[int32]int64, error) {
+	listed, err := admin.ListEndOffsets(ctx, topic)
+	if err == nil {
+		err = listed.Error()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read end offsets of topic %s: %w", topic, err)
+	}
+	ends := map[int32]int64{}
+	for partition, o := range listed[topic] {
+		ends[partition] = o.Offset
+	}
+	return ends, nil
+}
+
+// IndexerRuns reports whether the group has a member. A group that nothing has
+// used yet does not exist in Kafka, and so has none.
+func IndexerRuns(ctx context.Context, admin *kadm.Client, group string) (bool, error) {
+	groups, err := admin.DescribeGroups(ctx, group)
+	if err == nil {
+		err = groups.Error()
+	}
+	if errors.Is(err, kerr.GroupIDNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("describe consumer group %s: %w", group, err)
+	}
+	return len(groups[group].Members) > 0, nil
 }

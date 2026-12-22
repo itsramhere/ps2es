@@ -16,6 +16,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
+	"elastic-proj/internal/products"
 	"elastic-proj/internal/transform"
 )
 
@@ -25,6 +27,13 @@ const (
 
 	// touchBatch is how many rows one repair transaction locks.
 	touchBatch = 100
+)
+
+// Defaults for Config.
+const (
+	PageSize      = 500
+	SettleTimeout = 30 * time.Second
+	Grace         = 2 * time.Second
 )
 
 type Config struct {
@@ -110,11 +119,11 @@ func Run(ctx context.Context, cfg Config, db *pgx.Conn, kafka *kadm.Client, es *
 // adds documents with a foreign _id to the report, since those need none.
 func (r *reconciler) scan(ctx context.Context, report *Report) ([]int64, error) {
 	var suspects []int64
-	err := r.eachPageOfRows(ctx, func(page []row) error {
+	err := products.EachPage(ctx, r.db, r.cfg.PageSize, func(page []products.Row) error {
 		report.Rows += len(page)
 		ids := make([]int64, len(page))
 		for i, row := range page {
-			ids[i] = row.id
+			ids[i] = row.ID
 		}
 		docs, err := r.documents(ctx, ids)
 		if err != nil {
@@ -125,13 +134,13 @@ func (r *reconciler) scan(ctx context.Context, report *Report) ([]int64, error) 
 			return err
 		}
 		for _, row := range page {
-			doc := docs[row.id]
+			doc := docs[row.ID]
 			class, _, err := compare(row, doc)
 			if err != nil {
-				return fmt.Errorf("document %d: %w", row.id, err)
+				return fmt.Errorf("document %d: %w", row.ID, err)
 			}
 			if class != InSync || doc.version > now {
-				suspects = append(suspects, row.id)
+				suspects = append(suspects, row.ID)
 			}
 		}
 		return nil
@@ -193,7 +202,7 @@ func (r *reconciler) confirm(ctx context.Context, ids []int64) (found []Finding,
 			if err != nil {
 				return nil, nil, err
 			}
-			rows, err := r.rowsByID(ctx, chunk)
+			rows, err := products.ByID(ctx, r.db, chunk)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -256,14 +265,11 @@ func (r *reconciler) repair(ctx context.Context, found []Finding) error {
 func (r *reconciler) checkIndexerRuns(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.SettleTimeout)
 	defer cancel()
-	groups, err := r.kafka.DescribeGroups(ctx, r.cfg.Group)
-	if err == nil {
-		err = groups.Error()
-	}
+	running, err := pipeline.IndexerRuns(ctx, r.kafka, r.cfg.Group)
 	if err != nil {
-		return fmt.Errorf("describe consumer group %s: %w", r.cfg.Group, err)
+		return err
 	}
-	if len(groups[r.cfg.Group].Members) == 0 {
+	if !running {
 		return fmt.Errorf("nothing was repaired: a repair needs an indexer, and none is running in consumer group %s", r.cfg.Group)
 	}
 	return nil

@@ -2,15 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/esindex"
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/transform"
 )
@@ -51,14 +50,9 @@ func hasCommitted(ctx context.Context, admin *kadm.Client, group, topic string) 
 // index before it commits anything, so offsets without an index then always mean
 // that the index was removed.
 func ensureIndex(ctx context.Context, es *esbulk.Client, index, alias, group string, committed bool) error {
-	// A starting cluster reports every index as missing until it has loaded its
-	// state. The status is red until then, and this request is retried.
-	if status, body, err := es.Do(ctx, http.MethodGet, "/_cluster/health?wait_for_status=yellow&timeout=10s", nil); err != nil {
+	if err := esindex.WaitReady(ctx, es); err != nil {
 		return err
-	} else if status != http.StatusOK {
-		return fmt.Errorf("cluster health: status %d: %s", status, esbulk.Snippet(body))
 	}
-
 	exists, err := present(ctx, es, "/"+index)
 	if err != nil {
 		return err
@@ -69,17 +63,12 @@ func ensureIndex(ctx context.Context, es *esbulk.Client, index, alias, group str
 				"continuing would leave the index permanently incomplete. "+
 				"To rebuild it from the start of the topic, delete the consumer group first", index, group)
 		}
-		status, body, err := es.Do(ctx, http.MethodPut, "/"+index, transform.Index)
+		created, err := esindex.Create(ctx, es, index, transform.Index)
 		if err != nil {
 			return err
 		}
-		switch {
-		case status == http.StatusOK:
+		if created {
 			log.Printf("created index %s", index)
-		case strings.Contains(string(body), "resource_already_exists_exception"):
-			// Another indexer was faster.
-		default:
-			return fmt.Errorf("create index %s: status %d: %s", index, status, esbulk.Snippet(body))
 		}
 	}
 
@@ -88,26 +77,8 @@ func ensureIndex(ctx context.Context, es *esbulk.Client, index, alias, group str
 	if err != nil || exists {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{
-		"actions": []any{map[string]any{
-			"add": map[string]any{
-				"index": index,
-				"alias": alias,
-				"filter": map[string]any{
-					"bool": map[string]any{"must_not": map[string]any{"term": map[string]any{"deleted": true}}},
-				},
-			},
-		}},
-	})
-	if err != nil {
+	if err := esindex.MoveAlias(ctx, es, alias, nil, index); err != nil {
 		return err
-	}
-	status, response, err := es.Do(ctx, http.MethodPost, "/_aliases", body)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("create alias %s: status %d: %s", alias, status, esbulk.Snippet(response))
 	}
 	log.Printf("created alias %s for index %s", alias, index)
 	return nil

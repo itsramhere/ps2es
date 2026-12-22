@@ -215,18 +215,19 @@ func TestUnwrittenDeadLetterIsNotCommitted(t *testing.T) {
 }
 
 // crashPoint is a proxy in front of Elasticsearch that holds one bulk request,
-// so that the indexer can be killed at an exact moment.
+// so that something can happen at an exact moment, such as the death of its sender.
 type crashPoint struct {
 	*httptest.Server
-	arm  chan bool     // true: hold after Elasticsearch has answered, false: before it has seen the request
-	held chan struct{} // receives once the request is held
+	arm     chan bool     // true: hold after Elasticsearch has answered, false: before it has seen the request
+	held    chan string   // receives the request's body once it is held
+	release chan struct{} // lets a request go on that Elasticsearch has not seen
 }
 
 func newCrashPoint(t *testing.T) *crashPoint {
 	u, err := url.Parse(elasticsearchURL)
 	must(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(u)
-	c := &crashPoint{arm: make(chan bool, 1), held: make(chan struct{}, 1)}
+	c := &crashPoint{arm: make(chan bool, 1), held: make(chan string, 1), release: make(chan struct{})}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/_bulk") {
 			proxy.ServeHTTP(w, r)
@@ -240,14 +241,30 @@ func newCrashPoint(t *testing.T) *crashPoint {
 			if applied {
 				proxy.ServeHTTP(httptest.NewRecorder(), r)
 			}
-			c.held <- struct{}{}
-			<-r.Context().Done()
+			c.held <- string(body)
+			select {
+			case <-c.release:
+				proxy.ServeHTTP(w, r)
+			case <-r.Context().Done():
+			}
 		default:
 			proxy.ServeHTTP(w, r)
 		}
 	}))
 	t.Cleanup(c.Close)
 	return c
+}
+
+// waitHeld returns the body of the held request.
+func (c *crashPoint) waitHeld(t *testing.T) string {
+	t.Helper()
+	select {
+	case body := <-c.held:
+		return body
+	case <-time.After(patience):
+		t.Fatal("no bulk request to interrupt")
+		return ""
+	}
 }
 
 func TestKilledIndexerConverges(t *testing.T) {
@@ -270,11 +287,7 @@ func TestKilledIndexerConverges(t *testing.T) {
 			return err
 		})
 		es.arm <- applied
-		select {
-		case <-es.held:
-		case <-time.After(patience):
-			t.Fatal("no bulk request to interrupt")
-		}
+		es.waitHeld(t)
 		p.kill()
 		committed, left, err := lag(tg)
 		must(t, err)
@@ -365,10 +378,15 @@ func TestExistingAliasIsNotMoved(t *testing.T) {
 		waitDrained(t, tg)
 		p.stop()
 	}
-	_, body := request(t, http.MethodGet, "/_alias/"+first.alias, "")
+	expectAlias(t, first.alias, first.index)
+}
+
+func expectAlias(t *testing.T, alias, index string) {
+	t.Helper()
+	_, body := request(t, http.MethodGet, "/_alias/"+alias, "")
 	var indices map[string]any
 	must(t, json.Unmarshal(body, &indices))
-	if got := slices.Collect(maps.Keys(indices)); !reflect.DeepEqual(got, []string{first.index}) {
-		t.Errorf("alias points to %v, want only %s", got, first.index)
+	if got := slices.Collect(maps.Keys(indices)); !reflect.DeepEqual(got, []string{index}) {
+		t.Fatalf("alias points to %v, want only %s", got, index)
 	}
 }

@@ -36,7 +36,7 @@ func (r *reconciler) awaitDebezium(ctx context.Context, target int64) error {
 		if err != nil {
 			return state{}, err
 		}
-		ends, err := r.endOffsets(ctx)
+		ends, err := pipeline.EndOffsets(ctx, r.kafka, r.cfg.Topic)
 		if err != nil {
 			return state{}, err
 		}
@@ -61,7 +61,7 @@ func (r *reconciler) awaitDebezium(ctx context.Context, target int64) error {
 func (r *reconciler) awaitIndexer(ctx context.Context) error {
 	callCtx, cancel := context.WithTimeout(ctx, r.cfg.SettleTimeout)
 	defer cancel()
-	ends, err := r.endOffsets(callCtx)
+	ends, err := pipeline.EndOffsets(callCtx, r.kafka, r.cfg.Topic)
 	if err != nil {
 		return err
 	}
@@ -133,19 +133,4 @@ func (r *reconciler) slotPosition(ctx context.Context) (active bool, sent, confi
 		return false, 0, 0, fmt.Errorf("read replication slot %s: %w", r.cfg.Slot, err)
 	}
 	return active, sent, confirmed, nil
-}
-
-func (r *reconciler) endOffsets(ctx context.Context) (map[int32]int64, error) {
-	listed, err := r.kafka.ListEndOffsets(ctx, r.cfg.Topic)
-	if err == nil {
-		err = listed.Error()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read end offsets of topic %s: %w", r.cfg.Topic, err)
-	}
-	ends := map[int32]int64{}
-	for partition, o := range listed[r.cfg.Topic] {
-		ends[partition] = o.Offset
-	}
-	return ends, nil
 }

@@ -39,6 +39,7 @@ var (
 
 	indexerBinary    string
 	reconcilerBinary string
+	reindexerBinary  string
 	db               *pgxpool.Pool
 	kafka            *kgo.Client
 	admin            *kadm.Client
@@ -52,12 +53,13 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		// Real processes, not "go run", so that signals and exit codes get through.
-		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler").CombinedOutput(); err != nil {
+		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler", "../cmd/reindexer").CombinedOutput(); err != nil {
 			log.Printf("build: %v\n%s", err, out)
 			return 1
 		}
 		indexerBinary = filepath.Join(dir, "indexer")
 		reconcilerBinary = filepath.Join(dir, "reconciler")
+		reindexerBinary = filepath.Join(dir, "reindexer")
 		if db, err = pgxpool.New(context.Background(), databaseURL); err != nil {
 			log.Print(err)
 			return 1
@@ -212,25 +214,35 @@ func readAll(t *testing.T, topic string) []*kgo.Record {
 	return records
 }
 
-// process is one running indexer.
+// process is one running program.
 type process struct {
 	t      *testing.T
+	name   string
 	cmd    *exec.Cmd
 	output bytes.Buffer // read only after done
 	done   chan struct{}
 	err    error
 }
 
+// start runs an indexer.
 func start(t *testing.T, tg target, flags ...string) *process {
 	t.Helper()
-	p := &process{t: t, done: make(chan struct{})}
-	args := append([]string{
+	return launch(t, indexerBinary, append(tg.flags(), flags...)...)
+}
+
+func (tg target) flags() []string {
+	return []string{
 		"-elasticsearch", elasticsearchURL, "-topic", tg.topic,
 		"-index", tg.index, "-alias", tg.alias, "-group", tg.group,
-	}, flags...)
-	p.cmd = exec.Command(indexerBinary, args...)
-	p.cmd.Env = append(os.Environ(), "KAFKA_BROKERS="+strings.Join(brokers, ","))
-	p.cmd.Stderr = &p.output
+	}
+}
+
+func launch(t *testing.T, binary string, args ...string) *process {
+	t.Helper()
+	p := &process{t: t, name: filepath.Base(binary), done: make(chan struct{})}
+	p.cmd = exec.Command(binary, args...)
+	p.cmd.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "KAFKA_BROKERS="+strings.Join(brokers, ","))
+	p.cmd.Stdout, p.cmd.Stderr = &p.output, &p.output
 	must(t, p.cmd.Start())
 	go func() {
 		p.err = p.cmd.Wait()
@@ -239,7 +251,7 @@ func start(t *testing.T, tg target, flags ...string) *process {
 	t.Cleanup(func() {
 		p.kill()
 		if t.Failed() {
-			t.Logf("indexer %d:\n%s", p.cmd.Process.Pid, p.output.String())
+			t.Logf("%s %d:\n%s", p.name, p.cmd.Process.Pid, p.output.String())
 		}
 	})
 	return p
@@ -258,7 +270,7 @@ func (p *process) wait() (string, error) {
 	case <-p.done:
 		return p.output.String(), p.err
 	case <-time.After(patience):
-		p.t.Fatalf("indexer %d did not stop", p.cmd.Process.Pid)
+		p.t.Fatalf("%s %d did not stop", p.name, p.cmd.Process.Pid)
 		return "", nil
 	}
 }
