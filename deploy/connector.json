@@ -1,0 +1,27 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "tasks.max": "1",
+
+  "database.hostname": "postgres",
+  "database.port": "5432",
+  "database.user": "postgres",
+  "database.password": "postgres",
+  "database.dbname": "catalog",
+
+  "plugin.name": "pgoutput",
+  "slot.name": "debezium_products",
+  "publication.name": "products_pub",
+  "publication.autocreate.mode": "disabled",
+  "table.include.list": "public.products",
+  "topic.prefix": "cdc",
+  "snapshot.mode": "initial",
+
+  "decimal.handling.mode": "string",
+  "time.precision.mode": "adaptive",
+  "tombstones.on.delete": "false",
+
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false"
+}
