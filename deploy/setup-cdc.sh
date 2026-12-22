@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Creates the change topic, registers the connector and waits until it is
+# Creates the change and dead-letter topics, registers the connector and waits until it is
 # streaming. Safe to run any number of times.
 set -euo pipefail
 
@@ -7,12 +7,14 @@ cd "$(dirname "$0")"
 
 TOPIC=cdc.public.products
 PARTITIONS=6
+DLQ_TOPIC=$TOPIC.dlq
 CONNECTOR=products-connector
 SLOT=debezium_products
 CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
 TIMEOUT_SECONDS=120
 
 compose() { docker compose -f docker-compose.yml "$@"; }
+kafka_configs() { compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:19092 "$@"; }
 kafka_topics() { compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 "$@"; }
 
 # The topic is created here, not by auto-creation, so the partition count is
@@ -24,6 +26,15 @@ if [[ "$actual" != "$PARTITIONS" ]]; then
     echo "topic $TOPIC has $actual partitions, want $PARTITIONS; run 'make clean'" >&2
     exit 1
 fi
+
+# Events are kept for ever: an index is rebuilt by replaying the whole topic, so
+# an expired event would be a missing change.
+kafka_configs --alter --topic "$TOPIC" --add-config retention.ms=-1
+
+# A dead letter is a whole event plus headers, so it may be larger than the
+# largest event.
+kafka_topics --create --if-not-exists --topic "$DLQ_TOPIC" --partitions 1 --replication-factor 1
+kafka_configs --alter --topic "$DLQ_TOPIC" --add-config retention.ms=-1,max.message.bytes=2097152
 
 # PUT creates the connector or updates it in place.
 curl -fsS -X PUT -H 'Content-Type: application/json' \

@@ -1,0 +1,44 @@
+package main
+
+import (
+	"io"
+	"reflect"
+	"testing"
+)
+
+func TestParseConfig(t *testing.T) {
+	none := func(string) string { return "" }
+	c, err := parseConfig([]string{"-index", "products_v2"}, none, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.group != "indexer-products_v2" {
+		t.Errorf("group %q is not derived from the index", c.group)
+	}
+	if c.dlq != "cdc.public.products.dlq" || c.alias != "products_read" {
+		t.Errorf("dlq %q alias %q", c.dlq, c.alias)
+	}
+
+	env := func(name string) string {
+		return map[string]string{"KAFKA_BROKERS": "a:1,b:2", "ELASTICSEARCH_URL": "http://env:9"}[name]
+	}
+	if c, err = parseConfig([]string{"-elasticsearch", "http://flag:9"}, env, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.brokers, []string{"a:1", "b:2"}) || c.elasticsearch != "http://flag:9" {
+		t.Errorf("brokers %q elasticsearch %q, want the environment, then the flag, to win", c.brokers, c.elasticsearch)
+	}
+
+	for _, args := range [][]string{
+		{"extra"},
+		{"-elasticsearch", "localhost:9200"},
+		{"-index", ""},
+		{"-batch-records", "0"},
+		{"-batch-bytes", "0"},
+		{"-dlq", "cdc.public.products"},
+	} {
+		if _, err := parseConfig(args, none, io.Discard); err == nil {
+			t.Errorf("%q: want an error", args)
+		}
+	}
+}

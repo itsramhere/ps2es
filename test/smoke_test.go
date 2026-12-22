@@ -1,6 +1,5 @@
 //go:build smoke
 
-// Package test holds end-to-end tests. They need the stack from "make up".
 package test
 
 import (
@@ -9,8 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,10 +16,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const (
-	topic       = "cdc.public.products"
-	placeholder = "__debezium_unavailable_value"
-)
+const placeholder = "__debezium_unavailable_value"
 
 type row struct {
 	ID          int64  `json:"id"`
@@ -41,24 +35,15 @@ type envelope struct {
 	} `json:"source"`
 }
 
-func env(name, fallback string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return fallback
-}
-
 func TestChangesReachKafka(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	db, err := pgx.Connect(ctx, env("DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/catalog?sslmode=disable"))
+	db, err := pgx.Connect(ctx, databaseURL)
 	if err != nil {
 		t.Fatalf("connect to Postgres: %v", err)
 	}
 	defer db.Close(context.Background())
-
-	brokers := strings.Split(env("KAFKA_BROKERS", "localhost:9092"), ",")
 
 	// Note where the topic ends now, so that only new events are read.
 	admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
