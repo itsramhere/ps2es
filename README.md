@@ -5,11 +5,14 @@ change data capture:
 
 ```
 loadgen -> Postgres -> Debezium -> Kafka -> indexer -> Elasticsearch
+              ^                                             ^
+              +----------------- reconciler ----------------+
 ```
 
-**Status: phase 2.** Changes reach Elasticsearch, and crashes, duplicates and
-replays do not corrupt it. Still to come: a reconciler that compares and repairs
-the two stores, reindexing without downtime, and metrics.
+**Status: phase 3.** Changes reach Elasticsearch, and crashes, duplicates and
+replays do not corrupt it. A reconciler proves that the two stores match and
+repairs the index where they do not. Still to come: reindexing without downtime,
+and metrics.
 
 ## Prerequisites
 
@@ -25,8 +28,9 @@ make up      # start everything; returns once the connector is streaming
 make smoke   # check that changes arrive in Kafka as expected
 make index   # run the indexer until Ctrl-C (use a second terminal for the rest)
 make load    # generate traffic (30s by default)
+make reconcile   # compare Elasticsearch with Postgres
 make test    # unit tests
-make integration   # indexer tests against the running stack, about a minute
+make integration   # indexer and reconciler tests against the running stack, about 90 seconds
 make down    # stop, keep data
 make clean   # stop, delete data
 ```
@@ -71,9 +75,12 @@ For example, `make up POSTGRES_PORT=15432`. Pass the same value to later targets
 ```
 cmd/indexer/         Kafka to Elasticsearch
 cmd/loadgen/         load generator
+cmd/reconciler/      compares Elasticsearch with Postgres and repairs it
 internal/cdc/        change event parsing and the version rule
 internal/transform/  the search document and its index mapping
 internal/esbulk/     versioned bulk writes with retries
+internal/pipeline/   defaults and offset lookup shared by the commands
+internal/reconcile/  finding, confirming and repairing differences
 deploy/              Compose file, connector config, topic and connector setup
 migrations/          Postgres schema, applied when the database is first created
 test/                tests against the stack (build tags "smoke", "integration")
@@ -83,7 +90,7 @@ test/                tests against the stack (build tags "smoke", "integration")
 
 Do not run `make load` during `make integration`. The tests remove their own
 rows, indices, topics and groups, but their product events stay in the change
-topic.
+topic, and one of those rows cannot be indexed, so it leaves dead letters.
 
 ## Change events
 
@@ -116,7 +123,8 @@ Postgres keeps at most 2 GB of WAL for the replication slot
 the slot is lost; run `make clean && make up`.
 
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
-old documents in the index. Use `DELETE`.
+old documents in the index. Use `DELETE`, or run the reconciler with `-repair`
+afterwards.
 
 ## Indexer
 
@@ -187,3 +195,94 @@ docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-cons
   --bootstrap-server localhost:19092 --topic cdc.public.products.dlq --from-beginning \
   --timeout-ms 5000 --formatter-property print.headers=true --formatter-property print.key=true
 ```
+
+## Reconciler
+
+```sh
+make reconcile                  # check only
+make reconcile ARGS="-repair"   # check, repair, check again
+go run ./cmd/reconciler -h
+```
+
+It compares every row with its document and every live document with its row, then
+exits. Without `-repair` it changes no row and no document. It can run while the
+table is being written to. The indexer should be running, and a repair needs it.
+
+The report counts each kind of difference and lists up to 10 ids of each. For a
+stale document it names the fields that differ:
+
+```
+checked: rows=622 documents=622
+found: missing=1 tombstoned=0 stale=1 orphan=0 foreign-id=0 version-ahead=0
+  missing: 17
+  stale: 42 (name price)
+unsettled: 0
+result: differences remain
+```
+
+| Class | Meaning | `-repair` |
+|---|---|---|
+| `missing` | the row has no document | touches the row |
+| `tombstoned` | the row exists, but its document is marked as deleted | touches the row |
+| `stale` | the document's content differs from the row | touches the row |
+| `orphan` | a live document has no row | writes a tombstone |
+| `foreign-id` | the pipeline cannot have written this `_id`, for example `abc` | none: delete it by hand |
+| `version-ahead` | the document's version is higher than the current log position, so no change can overwrite it | none: rebuild the index |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | in sync, or everything was repaired |
+| 1 | differences remain |
+| 2 | wrong flags |
+| 3 | could not determine: an error, an interruption, a stuck pipeline, or only `unsettled` rows |
+
+`go run` and `make` replace these codes with their own. In a script, build the
+command first with `go build -o reconciler ./cmd/reconciler`.
+
+### How a difference is confirmed
+
+A change that is still on its way looks the same as damage. Each suspect is
+therefore checked again:
+
+1. Read the row's version (`xmin`), then the current log position.
+2. Wait until every change before that position has gone through Debezium, Kafka
+   and the indexer.
+3. Read the document, then the row.
+
+The difference is real only if the row is still the same version and the document
+is not newer than the log position. Otherwise the suspect gets another round, three
+in total. A row that keeps changing is then reported as `unsettled`, never as a
+difference, and is not repaired.
+
+If the pipeline makes no progress for `-settle-timeout` (30s), because the indexer,
+Debezium or the replication slot has stopped, the reconciler stops with exit code
+3 and repairs nothing.
+
+Debezium confirms its log position to Postgres every second, but only after a
+change to this table. On a quiet table the reconciler instead waits until Postgres
+has sent the log and no event has reached Kafka for `-grace` (2s). If Debezium
+stalls for longer than that while it holds events, a change on its way can be
+reported as a difference. Repairing it does no harm.
+
+### What a repair does
+
+The reconciler never writes product data to Elasticsearch. It touches the row with
+`UPDATE products SET id = id`, which changes no column, `updated_at` included, but
+makes Debezium send the row again. The indexer then writes the document. A row that
+another transaction has locked is skipped.
+
+An orphan gets a tombstone at its version plus one. A later change to that id has a
+much higher version, so it still wins.
+
+After the repair, the same confirmation runs again. What is still wrong is listed
+as `unrepaired`. The usual cause is a row that cannot be indexed: look for it in the
+[dead letters](#dead-letters). Each repair of such a row adds another one.
+
+### Limits
+
+- It reads both stores completely, so its run time grows with the table.
+- `-index` must name the index, not the alias.
+- A tombstone with a version that is too high is noticed only once its row exists
+  again.
+- `-group` must be the group that fills the index. With another one, the check
+  waits for the wrong indexer.

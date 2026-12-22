@@ -37,10 +37,11 @@ const patience = 60 * time.Second
 var (
 	elasticsearchURL = env("ELASTICSEARCH_URL", "http://127.0.0.1:9200")
 
-	indexerBinary string
-	db            *pgxpool.Pool
-	kafka         *kgo.Client
-	admin         *kadm.Client
+	indexerBinary    string
+	reconcilerBinary string
+	db               *pgxpool.Pool
+	kafka            *kgo.Client
+	admin            *kadm.Client
 )
 
 func TestMain(m *testing.M) {
@@ -50,12 +51,13 @@ func TestMain(m *testing.M) {
 			log.Fatal(err)
 		}
 		defer os.RemoveAll(dir)
-		// A real process, not "go run", so that signals reach it.
-		indexerBinary = filepath.Join(dir, "indexer")
-		if out, err := exec.Command("go", "build", "-o", indexerBinary, "../cmd/indexer").CombinedOutput(); err != nil {
-			log.Printf("build indexer: %v\n%s", err, out)
+		// Real processes, not "go run", so that signals and exit codes get through.
+		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler").CombinedOutput(); err != nil {
+			log.Printf("build: %v\n%s", err, out)
 			return 1
 		}
+		indexerBinary = filepath.Join(dir, "indexer")
+		reconcilerBinary = filepath.Join(dir, "reconciler")
 		if db, err = pgxpool.New(context.Background(), databaseURL); err != nil {
 			log.Print(err)
 			return 1
@@ -393,7 +395,7 @@ func compareWithPostgres(t *testing.T, alias string) error {
 	t.Helper()
 	docs := documents(t, alias)
 	rows, err := db.Query(t.Context(), `
-		SELECT id, sku, name, description, category, brand, price::text, currency::text,
+		SELECT id, sku, name, description, category, brand, price::text, currency,
 		       stock, attributes::text, active, created_at, updated_at
 		FROM products`)
 	must(t, err)

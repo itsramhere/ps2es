@@ -11,6 +11,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/transform"
 )
 
@@ -31,15 +32,12 @@ func checkTopics(ctx context.Context, admin *kadm.Client, topics ...string) erro
 
 // hasCommitted reports whether the group has already consumed part of the topic.
 func hasCommitted(ctx context.Context, admin *kadm.Client, group, topic string) (bool, error) {
-	offsets, err := admin.FetchOffsets(ctx, group)
-	if err == nil {
-		err = offsets.Error()
-	}
+	committed, err := pipeline.Committed(ctx, admin, group, topic)
 	if err != nil {
-		return false, fmt.Errorf("read offsets of group %s: %w", group, err)
+		return false, err
 	}
-	for _, o := range offsets[topic] {
-		if o.At > 0 {
+	for _, offset := range committed {
+		if offset > 0 {
 			return true, nil
 		}
 	}

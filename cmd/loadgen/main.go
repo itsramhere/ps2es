@@ -21,18 +21,15 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/time/rate"
-)
 
-const localDSN = "postgres://postgres:postgres@127.0.0.1:5432/catalog?sslmode=disable"
+	"elastic-proj/internal/pipeline"
+)
 
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("loadgen: ")
 
-	defaultDSN := os.Getenv("DATABASE_URL")
-	if defaultDSN == "" {
-		defaultDSN = localDSN
-	}
+	defaultDSN := pipeline.Env(os.Getenv)("DATABASE_URL", pipeline.DatabaseURL)
 	cfg, err := parseConfig(os.Args[1:], defaultDSN, os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
