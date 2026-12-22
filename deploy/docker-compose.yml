@@ -84,6 +84,10 @@ services:
       # Also how often Debezium confirms its position to Postgres, which the
       # reconciler waits for while the table is busy.
       OFFSET_FLUSH_INTERVAL_MS: 1000
+      # After a Kafka outage of more than about a minute, Connect by default holds
+      # its tasks back for up to 5 minutes, in case another worker returns. There
+      # is only this one.
+      CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS: 0
       REST_HOST_NAME: 0.0.0.0
       ADVERTISED_HOST_NAME: connect
       HEAP_OPTS: -Xms256m -Xmx1g

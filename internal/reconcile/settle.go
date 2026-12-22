@@ -24,10 +24,11 @@ func (r *reconciler) settle(ctx context.Context, target int64) error {
 }
 
 // awaitDebezium waits until Debezium has handed every change before target to
-// Kafka. The slot's confirmed position proves it, but moves only after an event
-// from this table and then only every few seconds. So it is also enough that
-// Postgres has sent everything before target and that nothing has arrived in
-// Kafka for the grace period: what Debezium still held would have.
+// Kafka. The slot's confirmed position proves it, but on a quiet table it moves
+// only after a heartbeat, every few seconds. So it is also enough that Postgres
+// has sent everything before target and that nothing has arrived in the change
+// topic for the grace period: what Debezium still held would have. Heartbeats go
+// to another topic and do not count.
 func (r *reconciler) awaitDebezium(ctx context.Context, target int64) error {
 	var quietSince time.Time
 	var lastEnds int64

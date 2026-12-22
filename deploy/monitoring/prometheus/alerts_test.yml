@@ -1,0 +1,232 @@
+# Run with "make test-alerts". Each test lists the alerts that fire, so an alert
+# that should have stayed silent fails it too. "_" is a missing scrape.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: healthy and idle, with a free metrics port and an index that has no lag
+    interval: 15s
+    input_series: &healthy
+      - &kafka_up { series: 'up{job="kafka"}', values: "1x120" }
+      - &brokers { series: 'kafka_brokers{job="kafka"}', values: "1x120" }
+      - &postgres_up { series: 'up{job="postgres"}', values: "1x120" }
+      - &pg_up { series: 'pg_up{job="postgres"}', values: "1x120" }
+      - &unused_port { series: 'up{job="indexer", instance="host.docker.internal:9104"}', values: "0x120" }
+      - &active { series: 'pg_replication_slots_slot_is_active{slot_name="debezium_products"}', values: "1x120" }
+      - &retained { series: 'pg_replication_slots_pg_wal_lsn_diff{slot_name="debezium_products"}', values: "50000000x120" }
+      - &cap { series: 'pg_settings_max_slot_wal_keep_size_bytes', values: "2147483648x120" }
+      - &wal_status { series: 'pg_replication_slots_wal_status{slot_name="debezium_products", wal_status="reserved"}', values: "1x120" }
+      - &no_letters { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products.dlq", partition="0"}', values: "3x120" }
+      - &end { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5000x120" }
+      - &committed { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "5000x120" }
+      - &member { series: 'kafka_consumergroup_members{consumergroup="indexer-products_v1"}', values: "1x120" }
+    promql_expr_test: &silent
+      - expr: count by (alertname) (count_over_time(ALERTS{alertstate="firing"}[30m]))
+        eval_time: 30m
+        exp_samples: []
+
+  - name: healthy under load, always a few events behind
+    interval: 15s
+    input_series:
+      - *kafka_up
+      - *brokers
+      - *postgres_up
+      - *pg_up
+      - *active
+      - *retained
+      - *cap
+      - *no_letters
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5800+7500x120" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "5000+7500x120" }
+      - *member
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="2"}', values: "0+14x120" }
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="+Inf"}', values: "0+15x120" }
+      - { series: 'indexer_searchable_pending_seconds{index="products_v1"}', values: "1x120" }
+    promql_expr_test: *silent
+
+  - name: a stack without any change yet needs no indexer
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "0x120" }
+    promql_expr_test: *silent
+
+  - name: a deleted consumer group is forgotten, although it was behind
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5000x120" }
+      - *committed
+      - *member
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v0", topic="cdc.public.products", partition="0"}', values: "10x4 stale" }
+      - { series: 'kafka_consumergroup_members{consumergroup="indexer-products_v0"}', values: "0x4 stale" }
+    promql_expr_test: *silent
+
+  - name: Debezium stops, and a restart of under a minute is no alert
+    interval: 15s
+    input_series:
+      - *pg_up
+      - { series: 'pg_replication_slots_slot_is_active{slot_name="debezium_products"}', values: "1x4 0x2 1x20 0x20" }
+    promql_expr_test:
+      - expr: count by (alertname) (count_over_time(ALERTS{alertstate="firing"}[6m]))
+        eval_time: 6m
+        exp_samples: []
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 9m
+        exp_samples:
+          - { labels: 'ALERTS{alertname="DebeziumNotReading", alertstate="firing", severity="critical", slot_name="debezium_products"}', value: 1 }
+
+  - name: the slot does not exist
+    interval: 15s
+    input_series:
+      - *pg_up
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{ labels: '{alertname="DebeziumNotReading"}', value: 1 }]
+
+  - name: the slot passes half of its limit
+    interval: 15s
+    input_series:
+      - *active
+      - *cap
+      - { series: 'pg_replication_slots_pg_wal_lsn_diff{slot_name="debezium_products"}', values: "1000000000x20 1100000000x20" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 8m
+        exp_samples: [{ labels: '{alertname="ReplicationSlotFillingUp"}', value: 1 }]
+
+  - name: a lost slot is one alert, not also an unread one
+    interval: 15s
+    input_series:
+      - { series: 'pg_replication_slots_slot_is_active{slot_name="debezium_products"}', values: "0x40" }
+      - { series: 'pg_replication_slots_wal_status{slot_name="debezium_products", wal_status="lost"}', values: "1x40" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{ labels: '{alertname="ReplicationSlotLost"}', value: 1 }]
+
+  - name: many events wait and more arrive than are indexed
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "0+3000x60" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "0+2000x60" }
+      - *member
+    promql_expr_test:
+      - expr: count by (alertname, consumergroup) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{ labels: '{alertname="IndexerNotCatchingUp", consumergroup="indexer-products_v1"}', value: 1 }]
+
+  - name: many events wait but the indexer gains on them
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "900000+500x60" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "0+2000x60" }
+      - *member
+    promql_expr_test:
+      - expr: count by (alertname) (count_over_time(ALERTS{alertstate="firing"}[15m]))
+        eval_time: 15m
+        exp_samples: []
+
+  - name: a few events wait and none is ever finished, in a group that has committed nothing (-1)
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5x60" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "-1x60" }
+      - *member
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{ labels: '{alertname="IndexerNotCatchingUp"}', value: 1 }]
+      - expr: consumergroup:lag:events
+        eval_time: 10m
+        exp_samples: [{ labels: 'consumergroup:lag:events{consumergroup="indexer-products_v1"}', value: 5 }]
+
+  - name: the indexer has stopped and changes go on
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5000+100x60" }
+      - *committed
+      - { series: 'kafka_consumergroup_members{consumergroup="indexer-products_v1"}', values: "0x60" }
+    promql_expr_test:
+      - expr: count by (alertname, consumergroup) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{ labels: '{alertname="NoIndexerRunning", consumergroup="indexer-products_v1"}', value: 1 }]
+
+  - name: there are changes and no indexer has ever run
+    interval: 15s
+    input_series:
+      - *end
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{ labels: '{alertname="NoIndexerRunning"}', value: 1 }]
+
+  - name: a dead letter counts for 15 minutes, across a missing scrape
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products.dlq", partition="0"}', values: "7x20 _x4 8x120" }
+    promql_expr_test:
+      - expr: count_over_time(ALERTS{alertstate="firing"}[5m])
+        eval_time: 5m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples: [{ labels: '{alertname="NewDeadLetter"}', value: 1 }]
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 25m
+        exp_samples: []
+
+  - name: searches find changes only after 30 seconds
+    interval: 15s
+    input_series:
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="10"}', values: "0x60" }
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="30"}', values: "0+15x60" }
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="+Inf"}', values: "0+15x60" }
+    promql_expr_test:
+      - expr: count by (alertname, index) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{ labels: '{alertname="SearchableDelayHigh", index="products_v1"}', value: 1 }]
+
+  - name: one old change on an idle index, such as the first one of a replay
+    interval: 15s
+    input_series:
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="10"}', values: "0x60" }
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="3600"}', values: "0x4 1x55" }
+      - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="+Inf"}', values: "0x4 1x55" }
+    promql_expr_test: *silent
+
+  - name: a search never finds the change
+    interval: 15s
+    input_series:
+      - { series: 'indexer_searchable_pending_seconds{index="products_v1"}', values: "0+15x60" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples: [{ labels: '{alertname="SearchableDelayHigh"}', value: 1 }]
+
+  - name: Postgres is down behind a running exporter, and the Kafka exporter is gone
+    interval: 15s
+    input_series:
+      - *postgres_up
+      - { series: 'pg_up{job="postgres"}', values: "0x60" }
+      - { series: 'up{job="kafka"}', values: "0x60" }
+      - *unused_port
+    promql_expr_test:
+      - expr: count by (alertname, job) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples:
+          - { labels: '{alertname="MonitoringSourceDown", job="postgres"}', value: 1 }
+          - { labels: '{alertname="MonitoringSourceDown", job="kafka"}', value: 1 }
+
+  - name: Kafka is down behind a running exporter
+    interval: 15s
+    input_series:
+      - *kafka_up
+    promql_expr_test:
+      - expr: count by (alertname, job) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{ labels: '{alertname="MonitoringSourceDown", job="kafka"}', value: 1 }]

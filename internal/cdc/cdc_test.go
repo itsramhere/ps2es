@@ -61,6 +61,18 @@ func TestParseDelete(t *testing.T) {
 	}
 }
 
+// A snapshot row was read at ts_ms, not committed then.
+func TestParseCommitTime(t *testing.T) {
+	committed := time.UnixMilli(1767323045123)
+	for op, want := range map[string]time.Time{"c": committed, "u": committed, "d": committed, "r": {}} {
+		value := event(op, row, row, `500,"ts_ms":1767323045123`)
+		c, ok, err := Parse([]byte(key), []byte(value))
+		if err != nil || !ok || !c.Committed.Equal(want) {
+			t.Errorf("op %s: committed %v ok=%t err=%v, want %v", op, c.Committed, ok, err, want)
+		}
+	}
+}
+
 func TestParseSkipsTombstone(t *testing.T) {
 	if _, ok, err := Parse([]byte(key), nil); ok || err != nil {
 		t.Errorf("ok=%t err=%v, want neither a change nor an error", ok, err)

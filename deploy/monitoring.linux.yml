@@ -1,0 +1,26 @@
+# On Linux a container on the default network cannot reach a port that the host
+# binds to 127.0.0.1, which is where the indexers serve their metrics. Prometheus
+# and Grafana therefore use the host's network, still on 127.0.0.1 only. The name
+# host.docker.internal keeps their own configuration the same everywhere.
+services:
+  prometheus:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: ["host.docker.internal:127.0.0.1"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --web.listen-address=127.0.0.1:${PROMETHEUS_PORT:-9090}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:${PROMETHEUS_PORT:-9090}/-/ready"]
+
+  grafana:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: ["host.docker.internal:127.0.0.1"]
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_SERVER_HTTP_PORT: ${GRAFANA_PORT:-3000}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:${GRAFANA_PORT:-3000}/api/health"]

@@ -6,86 +6,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
-	"os/exec"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
-
-// The reconciler's documented exit codes.
-const (
-	inSync       = 0
-	differences  = 1
-	undetermined = 3
-)
-
-// verdict is what one run of the reconciler reported.
-type verdict struct {
-	code              int
-	output            string
-	found, unrepaired map[string][]string // listed documents by class
-	repaired          int
-}
-
-func reconcile(t *testing.T, tg target, flags ...string) verdict {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*patience)
-	defer cancel()
-	args := append([]string{"-index", tg.index, "-group", tg.group, "-topic", tg.topic}, flags...)
-	cmd := exec.CommandContext(ctx, reconcilerBinary, args...)
-	cmd.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "KAFKA_BROKERS="+strings.Join(brokers, ","),
-		"ELASTICSEARCH_URL="+elasticsearchURL)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	start := time.Now()
-	if err := cmd.Run(); err != nil {
-		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
-			t.Fatal(err)
-		}
-	}
-	v := verdict{code: cmd.ProcessState.ExitCode(), output: stdout.String() + stderr.String(),
-		found: map[string][]string{}, unrepaired: map[string][]string{}}
-	t.Logf("reconciler %v took %s, exit code %d:\n%s", flags, time.Since(start).Round(time.Millisecond), v.code, v.output)
-
-	section := map[string][]string{}
-	counts := regexp.MustCompile(`([a-z-]+)=(\d+)`)
-	for line := range strings.Lines(stdout.String()) {
-		title, rest, _ := strings.Cut(strings.TrimRight(line, "\n"), ": ")
-		switch {
-		case title == "found" || title == "unrepaired":
-			section = v.found
-			if title == "unrepaired" {
-				section = v.unrepaired
-			}
-			for _, m := range counts.FindAllStringSubmatch(rest, -1) {
-				if m[2] != "0" {
-					section[m[1]] = nil // the next lines must list them
-				}
-			}
-		case title == "repaired":
-			v.repaired, _ = strconv.Atoi(rest)
-		case strings.HasPrefix(title, "  ") && rest != "":
-			section[strings.TrimSpace(title)] = strings.Split(rest, ", ")
-		}
-	}
-	return v
-}
-
-func (v verdict) expect(t *testing.T, code int, found map[string][]string) {
-	t.Helper()
-	if v.code != code || !reflect.DeepEqual(v.found, found) {
-		t.Fatalf("exit code %d, found %v; want %d, %v", v.code, v.found, code, found)
-	}
-}
 
 // expectNoFalseAlarm allows rows that changed too often to judge.
 func (v verdict) expectNoFalseAlarm(t *testing.T) {

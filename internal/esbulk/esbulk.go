@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,7 +26,13 @@ type Client struct {
 	http     http.Client
 
 	minBackoff, maxBackoff time.Duration
+
+	retries atomic.Int64
 }
+
+// Retries returns how many requests were sent again, in whole or in part, since
+// the client was created. It may be called at any time.
+func (c *Client) Retries() int64 { return c.retries.Load() }
 
 // New returns a client for the cluster at url. A bulk request holds at most
 // maxBytes, unless a single document is larger than that.
@@ -243,8 +250,10 @@ func retryable(status int) bool {
 	return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500
 }
 
-// sleep waits between half and all of an exponentially growing delay.
+// sleep comes before every retry. It waits between half and all of an
+// exponentially growing delay.
 func (c *Client) sleep(ctx context.Context, attempt int) error {
+	c.retries.Add(1)
 	d := c.maxBackoff
 	if attempt < 20 { // beyond that the shift could overflow
 		d = min(d, c.minBackoff<<attempt)

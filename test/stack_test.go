@@ -1,4 +1,4 @@
-//go:build smoke || integration
+//go:build smoke || integration || faults
 
 // Package test holds end-to-end tests. They need the stack from "make up".
 package test

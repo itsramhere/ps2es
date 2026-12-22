@@ -1,0 +1,76 @@
+# Prometheus and Grafana for the stack in docker-compose.yml, whose project and
+# network they share. "make monitoring" starts them.
+#
+# The indexers run on the host, so Prometheus reaches everything through ports on
+# host.docker.internal. On Linux that needs monitoring.linux.yml as well.
+name: elastic-sync
+
+services:
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    command:
+      - --kafka.server=kafka:19092
+      - --topic.filter=^cdc[.]public[.]products([.]dlq)?$$
+      - --group.filter=^indexer-
+    # It exits if Kafka is not there when it starts.
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9308:9308"
+
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    environment:
+      DATA_SOURCE_URI: postgres:5432/catalog?sslmode=disable
+      DATA_SOURCE_USER: postgres
+      DATA_SOURCE_PASS: postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9187:9187"
+
+  prometheus:
+    image: quay.io/prometheus/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    environment:
+      # Everybody who can reach the port may look. Nobody can log in: the
+      # dashboard comes from a file.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/pipeline.json
+      # No calls to the outside.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      PROMETHEUS_PORT: ${PROMETHEUS_PORT:-9090}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  prometheus-data:

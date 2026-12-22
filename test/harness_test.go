@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration || faults
 
 package test
 
@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,14 +87,19 @@ func must(t *testing.T, err error) {
 // error if that takes too long.
 func eventually(t *testing.T, what string, check func() error) {
 	t.Helper()
-	deadline := time.Now().Add(patience)
+	within(t, patience, what, check)
+}
+
+func within(t *testing.T, limit time.Duration, what string, check func() error) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
 	for {
 		err := check()
 		if err == nil {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: gave up after %s: %v", what, patience, err)
+			t.Fatalf("%s: gave up after %s: %v", what, limit, err)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -219,15 +225,44 @@ type process struct {
 	t      *testing.T
 	name   string
 	cmd    *exec.Cmd
-	output bytes.Buffer // read only after done
+	output output
 	done   chan struct{}
 	err    error
 }
 
-// start runs an indexer.
+// output collects what a process prints, and can be read while it runs.
+type output struct {
+	mu   sync.Mutex
+	text bytes.Buffer
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.text.Write(p)
+}
+
+func (o *output) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.text.String()
+}
+
+// start runs an indexer. It serves no metrics unless the flags say so, because
+// many run at once.
 func start(t *testing.T, tg target, flags ...string) *process {
 	t.Helper()
-	return launch(t, indexerBinary, append(tg.flags(), flags...)...)
+	return launch(t, indexerBinary, slices.Concat(tg.flags(), []string{"-metrics", ""}, flags)...)
+}
+
+// ended reports whether the process has stopped, wanted or not.
+func (p *process) ended() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (tg target) flags() []string {
@@ -339,6 +374,72 @@ func waitDrained(t *testing.T, tg target) {
 			}
 			return err
 		})
+	}
+}
+
+// The reconciler's documented exit codes.
+const (
+	inSync       = 0
+	differences  = 1
+	undetermined = 3
+)
+
+// verdict is what one run of the reconciler reported.
+type verdict struct {
+	code              int
+	output            string
+	found, unrepaired map[string][]string // listed documents by class
+	repaired          int
+}
+
+func reconcile(t *testing.T, tg target, flags ...string) verdict {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*patience)
+	defer cancel()
+	args := append([]string{"-index", tg.index, "-group", tg.group, "-topic", tg.topic}, flags...)
+	cmd := exec.CommandContext(ctx, reconcilerBinary, args...)
+	cmd.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "KAFKA_BROKERS="+strings.Join(brokers, ","),
+		"ELASTICSEARCH_URL="+elasticsearchURL)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	start := time.Now()
+	if err := cmd.Run(); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
+	v := verdict{code: cmd.ProcessState.ExitCode(), output: stdout.String() + stderr.String(),
+		found: map[string][]string{}, unrepaired: map[string][]string{}}
+	t.Logf("reconciler %v took %s, exit code %d:\n%s", flags, time.Since(start).Round(time.Millisecond), v.code, v.output)
+
+	section := map[string][]string{}
+	counts := regexp.MustCompile(`([a-z-]+)=(\d+)`)
+	for line := range strings.Lines(stdout.String()) {
+		title, rest, _ := strings.Cut(strings.TrimRight(line, "\n"), ": ")
+		switch {
+		case title == "found" || title == "unrepaired":
+			section = v.found
+			if title == "unrepaired" {
+				section = v.unrepaired
+			}
+			for _, m := range counts.FindAllStringSubmatch(rest, -1) {
+				if m[2] != "0" {
+					section[m[1]] = nil // the next lines must list them
+				}
+			}
+		case title == "repaired":
+			v.repaired, _ = strconv.Atoi(rest)
+		case strings.HasPrefix(title, "  ") && rest != "":
+			section[strings.TrimSpace(title)] = strings.Split(rest, ", ")
+		}
+	}
+	return v
+}
+
+func (v verdict) expect(t *testing.T, code int, found map[string][]string) {
+	t.Helper()
+	if v.code != code || !reflect.DeepEqual(v.found, found) {
+		t.Fatalf("exit code %d, found %v; want %d, %v", v.code, v.found, code, found)
 	}
 }
 
@@ -478,6 +579,7 @@ func waitConverged(t *testing.T, tg target) {
 // the test ends.
 type load struct {
 	cancel  context.CancelFunc
+	outages bool // go on after an error, because Postgres itself may go away
 	wg      sync.WaitGroup
 	mu      sync.Mutex
 	changes int
@@ -485,9 +587,14 @@ type load struct {
 	err     error
 }
 
-func startLoad(t *testing.T) *load {
+func startLoad(t *testing.T) *load { return newLoad(t, false) }
+
+// startToughLoad returns a load that goes on after Postgres was away.
+func startToughLoad(t *testing.T) *load { return newLoad(t, true) }
+
+func newLoad(t *testing.T, outages bool) *load {
 	ctx, cancel := context.WithCancel(t.Context())
-	l := &load{cancel: cancel}
+	l := &load{cancel: cancel, outages: outages}
 	prefix := uniqueName("IT")
 	t.Cleanup(func() {
 		l.stop()
@@ -576,8 +683,18 @@ func (l *load) run(ctx context.Context, prefix string, r *rand.Rand) error {
 				return exec(`DELETE FROM products WHERE id = $1`, id)
 			}
 		})
-		if err != nil {
+		if err != nil && !l.outages {
 			return err
+		}
+		if err != nil {
+			// The change may be committed or not, so ask which rows there are.
+			time.Sleep(500 * time.Millisecond)
+			if rows, err := db.Query(context.Background(), `SELECT id FROM products WHERE sku LIKE $1 || '-%'`, prefix); err == nil {
+				if ids, err := pgx.CollectRows(rows, pgx.RowTo[int64]); err == nil {
+					live = ids
+				}
+			}
+			continue
 		}
 		l.mu.Lock()
 		l.changes++

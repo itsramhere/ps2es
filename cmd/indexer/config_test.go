@@ -36,9 +36,28 @@ func TestParseConfig(t *testing.T) {
 		{"-batch-records", "0"},
 		{"-batch-bytes", "0"},
 		{"-dlq", "cdc.public.products"},
+		{"-metrics", "9101"},
+		{"-metrics", "localhost:http"},
+		{"-metrics", "localhost:9104-9101"},
+		{"-metrics", "localhost:9101-"},
+		{"-metrics", "localhost:65535-65536"},
 	} {
 		if _, err := parseConfig(args, none, io.Discard); err == nil {
 			t.Errorf("%q: want an error", args)
+		}
+	}
+}
+
+func TestMetricsAddresses(t *testing.T) {
+	for raw, want := range map[string][]string{
+		"":                nil,
+		"localhost:0":     {"localhost:0"},
+		"[::1]:9101-9102": {"[::1]:9101", "[::1]:9102"},
+		"127.0.0.1:65535": {"127.0.0.1:65535"},
+		defaultMetrics:    {"127.0.0.1:9101", "127.0.0.1:9102", "127.0.0.1:9103", "127.0.0.1:9104"},
+	} {
+		if got, err := metricsAddresses(raw); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: got %q, %v; want %q", raw, got, err, want)
 		}
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"strings"
 
 	"elastic-proj/internal/pipeline"
@@ -20,14 +22,20 @@ type config struct {
 	group         string
 	batchRecords  int
 	batchBytes    int
+	metrics       []string // addresses to try in turn for the metrics; none turns them off
 }
+
+// defaultMetrics leaves room for several indexers side by side, for example
+// while an index is being replaced. deploy/monitoring/prometheus.yml lists the
+// same ports.
+const defaultMetrics = "127.0.0.1:9101-9104"
 
 // parseConfig reads command-line flags. Environment variables, read through
 // getenv, replace the built-in connection defaults.
 func parseConfig(args []string, getenv func(string) string, out io.Writer) (config, error) {
 	env := pipeline.Env(getenv)
 	var c config
-	var brokers string
+	var brokers, metrics string
 	fs := flag.NewFlagSet("indexer", flag.ContinueOnError)
 	fs.SetOutput(out)
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
@@ -39,6 +47,7 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	fs.StringVar(&c.group, "group", "", "consumer group (default indexer-<index>, so that each index has its own offsets)")
 	fs.IntVar(&c.batchRecords, "batch-records", 1000, "most events per batch")
 	fs.IntVar(&c.batchBytes, "batch-bytes", 5<<20, "most bytes per bulk request")
+	fs.StringVar(&metrics, "metrics", defaultMetrics, "address to serve Prometheus metrics on: the first free port of the range; empty turns them off")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -46,6 +55,10 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
 	c.brokers = strings.Split(brokers, ",")
+	var err error
+	if c.metrics, err = metricsAddresses(metrics); err != nil {
+		return config{}, err
+	}
 	if c.dlq == "" {
 		c.dlq = c.topic + ".dlq"
 	}
@@ -65,4 +78,29 @@ func (c config) validate() error {
 		return errors.New("batch-records and batch-bytes must be positive")
 	}
 	return pipeline.CheckElasticsearchURL(c.elasticsearch)
+}
+
+// metricsAddresses expands host:port or host:first-last.
+func metricsAddresses(raw string) ([]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	host, ports, err := net.SplitHostPort(raw)
+	if err != nil {
+		return nil, fmt.Errorf("metrics: %w", err)
+	}
+	from, to, isRange := strings.Cut(ports, "-")
+	if !isRange {
+		to = from
+	}
+	first, err1 := strconv.ParseUint(from, 10, 16)
+	last, err2 := strconv.ParseUint(to, 10, 16)
+	if err1 != nil || err2 != nil || first > last {
+		return nil, fmt.Errorf("metrics: %q is not a port or a range of ports", ports)
+	}
+	var addresses []string
+	for port := first; port <= last; port++ {
+		addresses = append(addresses, net.JoinHostPort(host, strconv.FormatUint(port, 10)))
+	}
+	return addresses, nil
 }

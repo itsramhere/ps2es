@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Creates the change and dead-letter topics, registers the connector and waits until it is
-# streaming. Safe to run any number of times.
+# Creates the topics and the heartbeat table, registers the connector and waits until it
+# is streaming. Safe to run any number of times.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 TOPIC=cdc.public.products
 PARTITIONS=6
 DLQ_TOPIC=$TOPIC.dlq
+HEARTBEAT_TOPIC=__debezium-heartbeat.cdc
 CONNECTOR=products-connector
 SLOT=debezium_products
 CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
@@ -35,6 +36,13 @@ kafka_configs --alter --topic "$TOPIC" --add-config retention.ms=-1
 # largest event.
 kafka_topics --create --if-not-exists --topic "$DLQ_TOPIC" --partitions 1 --replication-factor 1
 kafka_configs --alter --topic "$DLQ_TOPIC" --add-config retention.ms=-1,max.message.bytes=2097152
+
+# Debezium sends its heartbeats to a topic of its own, never to the change topic.
+# Nobody reads them.
+kafka_topics --create --if-not-exists --topic "$HEARTBEAT_TOPIC" --partitions 1 --replication-factor 1
+kafka_configs --alter --topic "$HEARTBEAT_TOPIC" --add-config retention.ms=3600000,segment.ms=3600000
+
+compose exec -T postgres psql -U postgres -d catalog -q -v ON_ERROR_STOP=1 <../migrations/002_heartbeat.sql
 
 # PUT creates the connector or updates it in place.
 curl -fsS -X PUT -H 'Content-Type: application/json' \

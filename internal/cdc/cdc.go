@@ -36,6 +36,10 @@ type Change struct {
 	ID      int64
 	Version int64 // orders the changes to one row
 	Row     *Row  // nil if the row was deleted
+
+	// Committed is when Postgres committed the change, to the millisecond. It is
+	// zero for a snapshot row, and where the event does not tell.
+	Committed time.Time
 }
 
 // SnapshotVersion is the version of a row that was read from the table and not
@@ -52,7 +56,8 @@ type envelope struct {
 	Before json.RawMessage `json:"before"`
 	After  json.RawMessage `json:"after"`
 	Source struct {
-		LSN int64 `json:"lsn"`
+		LSN         int64 `json:"lsn"`
+		CommittedMS int64 `json:"ts_ms"`
 	} `json:"source"`
 }
 
@@ -80,6 +85,9 @@ func parse(key, value []byte) (Change, error) {
 		return Change{}, err
 	}
 	c := Change{ID: id, Version: v}
+	if e.Op != "r" && e.Source.CommittedMS > 0 {
+		c.Committed = time.UnixMilli(e.Source.CommittedMS)
+	}
 
 	image := e.After
 	if e.Op == "d" {

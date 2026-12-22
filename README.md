@@ -10,17 +10,19 @@ loadgen -> Postgres -> Debezium -> Kafka -> indexer -> Elasticsearch
               +----------------- reindexer -----------------+
 ```
 
-**Status: phase 4.** Changes reach Elasticsearch, and crashes, duplicates and
+**Status: phase 5.** Changes reach Elasticsearch, and crashes, duplicates and
 replays do not corrupt it. A reconciler proves that the two stores match and
 repairs the index where they do not. A reindexer replaces the index, for example
-to change its mapping, while reads and writes continue. Still to come: metrics.
+to change its mapping, while reads and writes continue. A dashboard and alerts show
+how the pipeline is doing, and tests that kill each part of it show that no change is
+lost. Still to come: benchmarks.
 
 ## Prerequisites
 
-- Docker with Compose v2
+- Docker with Compose 2.24.4 or newer
 - Go 1.27
 - `make`, `bash`, `curl`, `jq`
-- About 4 GB of free memory
+- About 4 GB of free memory, 5 GB with the monitoring
 
 ## Quick start
 
@@ -30,8 +32,9 @@ make smoke   # check that changes arrive in Kafka as expected
 make index   # run the indexer until Ctrl-C (use a second terminal for the rest)
 make load    # generate traffic (30s by default)
 make reconcile   # compare Elasticsearch with Postgres
+make monitoring  # start the dashboard, http://localhost:3000
 make test    # unit tests
-make integration   # tests of the programs against the running stack, about 2 minutes
+make integration   # tests of the programs against the running stack, 3 minutes or more
 make down    # stop, keep data
 make clean   # stop, delete data
 ```
@@ -68,6 +71,10 @@ is `postgres`/`postgres`), so this is for local development only.
 | Kafka          | 9092 | `KAFKA_PORT`         |
 | Kafka Connect  | 8083 | `CONNECT_PORT`       |
 | Elasticsearch  | 9200 | `ELASTICSEARCH_PORT` |
+| Grafana        | 3000 | `GRAFANA_PORT`       |
+| Prometheus     | 9090 | `PROMETHEUS_PORT`    |
+| Kafka and Postgres exporters | 9308, 9187 | fixed, `prometheus.yml` names them |
+| Indexers' metrics | 9101 to 9104 | the indexer's `-metrics`, and `prometheus.yml` |
 
 For example, `make up POSTGRES_PORT=15432`. Pass the same value to later targets.
 
@@ -87,15 +94,19 @@ internal/products/   reading the products table
 internal/reconcile/  finding, confirming and repairing differences
 deploy/              Compose file, connector config, topic and connector setup
 deploy/mappings/     an example of a changed index mapping
+deploy/monitoring/   Prometheus configuration and alerts, Grafana dashboard
 migrations/          Postgres schema, applied when the database is first created
-test/                tests against the stack (build tags "smoke", "integration")
+test/                tests against the stack (build tags "smoke", "integration", "faults")
 ```
 
-`make clean` is needed to apply a changed migration.
+`make clean` is needed to apply a change to `001_products.sql`. `make up` applies
+`002_heartbeat.sql` every time.
 
 Do not run `make load` during `make integration`. The tests remove their own
 rows, indices, topics and groups, but their product events stay in the change
-topic, and one of those rows cannot be indexed, so it leaves dead letters.
+topic, and one of those rows cannot be indexed, so it leaves dead letters. Several
+tests read the whole topic, so they get slower with every run. After the fault tests
+or a long load, start with `make clean && make up`.
 
 ## Change events
 
@@ -128,6 +139,15 @@ large unchanged values are never replaced by a placeholder. The cost is more WAL
 Postgres keeps at most 2 GB of WAL for the replication slot
 (`max_slot_wal_keep_size`). If the connector is down long enough to exceed it,
 the slot is lost; run `make clean && make up`.
+
+That limit counts everything written to Postgres, not only the changes to
+`products`, and Debezium confirms its position only when it receives something.
+Every 5 seconds it therefore updates the one row of `debezium_heartbeat`. Without
+this, writes to other tables would use up the 2 GB while `products` is quiet, and
+the slot would be lost although Debezium runs. The heartbeats go to the topic
+`__debezium-heartbeat.cdc`, which nothing reads, and never to the change topic. Any
+other database that this pipeline is pointed at needs the table and its place in
+the publication too.
 
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
 old documents in the index. Use `DELETE`, or run the reconciler with `-repair`
@@ -166,6 +186,7 @@ minute, and a late update could then bring the row back.
 | What fails | What happens |
 |---|---|
 | Network, 429, 5xx | retried with backoff until it works; only the failed items are sent again |
+| Kafka is away | the indexer waits and goes on when it is back; it gives up only while it starts. It also stops if it cannot commit for a minute because the change topic is gone, or if that topic was created anew |
 | One event is malformed, or Elasticsearch cannot parse its document | dead letter; later events continue |
 | Index missing or closed, wrong mapping, access refused | the process stops with an error and commits nothing for that batch |
 
@@ -270,9 +291,10 @@ If the pipeline makes no progress for `-settle-timeout` (30s), because the index
 Debezium or the replication slot has stopped, the reconciler stops with exit code
 3 and repairs nothing.
 
-Debezium confirms its log position to Postgres every second, but only after a
-change to this table. On a quiet table the reconciler instead waits until Postgres
-has sent the log and no event has reached Kafka for `-grace` (2s). If Debezium
+Debezium confirms its log position to Postgres every second while this table
+changes, and otherwise after a [heartbeat](#change-events), every 5 seconds. On a
+quiet table the reconciler does not wait for that. It is enough that Postgres has
+sent the log and no change event has reached Kafka for `-grace` (2s). If Debezium
 stalls for longer than that while it holds events, a change on its way can be
 reported as a difference. Repairing it does no harm.
 
@@ -466,3 +488,101 @@ it to the new one. Elasticsearch applies both at once.
   then. To correct a mapping, delete the new index and build again.
 - While the alias points to the new index, an index that nobody feeds is not a way
   back. Keep the old indexer running.
+
+## Monitoring
+
+```sh
+make monitoring   # also applies changed rules
+make test-alerts  # unit tests of the alert rules, needs no stack
+```
+
+- The dashboard is at <http://localhost:3000>. It needs no login.
+- The alerts are at <http://localhost:9090/alerts>, with what to do for each. The
+  dashboard lists those that are on. Nothing sends them anywhere.
+
+`make down` stops the monitoring with the rest and keeps its history. `make clean`
+deletes it.
+
+Prometheus runs in a container and the indexers do not. On Linux it uses the host's
+network to reach them, and elsewhere the name `host.docker.internal` that Docker
+Desktop provides. The Makefile chooses by `uname`. With Docker Desktop inside WSL, use
+`make monitoring HOST_NETWORK=`, and the same for `down` and `clean`.
+
+### The indexer's metrics
+
+Each indexer serves its metrics on the first free port from 9101 to 9104, so that
+several can run side by side. Prometheus asks all four, and an unused one shows as
+down there, which is normal. If all are taken, the indexer says so and works
+without metrics. `-metrics host:port` or `-metrics host:first-last` chooses other
+ports, and `-metrics ""` turns them off.
+
+| Metric | Meaning |
+|---|---|
+| `indexer_events_total` | events by `outcome`: `indexed`, `superseded` or `dead_lettered` |
+| `indexer_elasticsearch_retries_total` | requests to Elasticsearch that were sent again |
+| `indexer_batch_duration_seconds` | from receiving a batch to committing its offsets |
+| `indexer_commit_to_indexed_seconds` | from the commit in Postgres until Elasticsearch had stored the change |
+| `indexer_commit_to_searchable_seconds` | from the commit in Postgres until a search found the change |
+| `indexer_searchable_pending_seconds` | how long the change being measured has waited so far, 0 if there is none |
+
+The two delays differ. Elasticsearch shows new documents to searches only after a
+refresh, once a second by default.
+
+- **Commit to indexed** covers every live change that was indexed. Snapshot rows and
+  superseded events have no meaningful delay and are left out.
+- **Commit to searchable** is a sample. At most once a second the indexer picks one
+  change of the batch it has just written and searches for it every 100 ms until it
+  shows up. A slow or failing search costs samples and never delays indexing. These
+  searches keep Elasticsearch refreshing every second. Without any search for 30
+  seconds, it would stop until the next one.
+
+Both delays compare the clock of Postgres with that of the indexer's host.
+
+### Alerts
+
+| Alert | Meaning | What to do |
+|---|---|---|
+| `DebeziumNotReading` | Nothing has read the replication slot for a minute, or it does not exist. Changes wait in Postgres. | Read the log of `connect`, then `make up`, which restarts a failed connector. |
+| `ReplicationSlotFillingUp` | The slot keeps more than half of the 2 GB it may keep. | The same, and check that Kafka runs. If both do, look for a very long transaction in Postgres. |
+| `ReplicationSlotLost` | Postgres dropped log that Debezium had not read. Changes are missing. | `make clean && make up`. This deletes all data. |
+| `IndexerNotCatchingUp` | An indexer runs, but over 1000 events wait and they do not get fewer, or some wait and none is finished. | Read the indexer's output. If Elasticsearch is unavailable, bring it back. Otherwise start another indexer. |
+| `NoIndexerRunning` | Events have waited for 2 minutes and no indexer is in the group, or none has ever run. | `make index`, for that index. If one runs, read its output: Kafka drops an indexer that is stuck in one batch, for example while Elasticsearch is away, once another one joins or leaves. It returns by itself. For a retired index, [delete its group](#reindexing). While the reindexer builds an index, wait. |
+| `NewDeadLetter` | An event of the last 15 minutes could not be indexed. | Look at the [dead letters](#dead-letters) and correct the row. |
+| `SearchableDelayHigh` | For 3 minutes, one change in ten has taken more than 10 seconds to become searchable, or one has waited over a minute. | After an outage, wait for the lag to drain. Otherwise compare the two delays: if only this one is high, Elasticsearch is slow to refresh or search. |
+| `MonitoringSourceDown` | Prometheus gets no data from Kafka or Postgres, so other alerts cannot fire. | Check that the service itself runs, then `make monitoring`. |
+
+## Fault tests
+
+```sh
+make faults                                     # about 15 minutes
+make faults ARGS="-run TestKafkaRestart"        # one of them
+make faults ARGS="-run TestElasticsearchOutage -args -outage 5m"
+```
+
+**These tests stop and kill the containers of this stack.** Do not use the stack
+for anything else meanwhile, and stop your own indexers first. Each test starts what
+it took down, even if it fails, and `make faults` ends with `make up`. If you
+interrupt it, run `make up` yourself.
+
+Every test changes rows all the time, also during the fault. It ends by comparing
+every row with its document, and then the reconciler must report exit code 0.
+
+| Fault | What must happen |
+|---|---|
+| Indexers are killed and replaced, 10 times | Nothing is lost from the batches they held. |
+| Indexers join and leave, between 1 and 4 | The partitions move, and nothing is lost. |
+| Elasticsearch is stopped, or killed, for 30 seconds. The second time an indexer is killed meanwhile | The lag grows and no offset is committed. Afterwards the lag drains. |
+| Debezium is stopped, or killed, until `DebeziumNotReading` fires, more than a minute | The slot is inactive and keeps more log, and Debezium then catches up. |
+| Kafka is stopped, or killed, for 30 seconds, also in the middle of a batch | The indexer waits, commits what it had finished and goes on by itself. |
+| Postgres is stopped, or killed | Debezium connects again, for heartbeats too. |
+| A malformed event | It becomes a dead letter, the metrics and `NewDeadLetter` show it, and other events go on. |
+
+`-outage` sets the shortest length for Elasticsearch, Debezium and Kafka. From 4 minutes
+on, the Elasticsearch test also waits until `IndexerNotCatchingUp` or `NoIndexerRunning`
+fires.
+
+### Limits
+
+- There is one Kafka broker and one Elasticsearch node. The tests kill processes, not
+  machines or disks.
+- Nothing supervises the indexers, which run on the host. If one stops, start it again.

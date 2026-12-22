@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: kafka
+    static_configs:
+      - targets: ["host.docker.internal:9308"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["host.docker.internal:9187"]
+
+  # The ports an indexer chooses from. Those without an indexer show as down,
+  # which is normal.
+  - job_name: indexer
+    static_configs:
+      - targets:
+          - host.docker.internal:9101
+          - host.docker.internal:9102
+          - host.docker.internal:9103
+          - host.docker.internal:9104

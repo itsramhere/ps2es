@@ -16,6 +16,9 @@
   "topic.prefix": "cdc",
   "snapshot.mode": "initial",
 
+  "heartbeat.interval.ms": "5000",
+  "heartbeat.action.query": "INSERT INTO debezium_heartbeat (id, beat_at) VALUES (1, now()) ON CONFLICT (id) DO UPDATE SET beat_at = EXCLUDED.beat_at",
+
   "decimal.handling.mode": "string",
   "time.precision.mode": "adaptive",
   "tombstones.on.delete": "false",

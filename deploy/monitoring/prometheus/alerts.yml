@@ -1,0 +1,141 @@
+# "make test-alerts" runs the tests in alerts_test.yml. The README explains each
+# alert and what to do.
+groups:
+  - name: pipeline
+    rules:
+      # Counted from the end of the topic and not taken from the exporter's own
+      # lag, which is -1 while a group has not committed anything yet.
+      - record: consumergroup:lag:events
+        expr: >
+          sum by (consumergroup) (
+            clamp_min(
+              kafka_topic_partition_current_offset{topic="cdc.public.products"}
+              - on (topic, partition) group_right ()
+              clamp_min(kafka_consumergroup_current_offset{consumergroup=~"indexer-.+"}, 0),
+            0)
+          )
+
+      - alert: DebeziumNotReading
+        expr: >
+          (
+            pg_replication_slots_slot_is_active{slot_name="debezium_products"} == 0
+            unless on (slot_name) pg_replication_slots_wal_status{wal_status="lost"} == 1
+          )
+          or
+          (pg_up == 1 unless on () pg_replication_slots_slot_is_active{slot_name="debezium_products"})
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: Debezium is not reading the replication slot
+          description: >-
+            Changes no longer reach Kafka, and Postgres keeps its log until they do. Past 2 GB the
+            slot is lost. Look at "docker compose -f deploy/docker-compose.yml logs connect", then
+            run "make up", which restarts a failed connector.
+
+      - alert: ReplicationSlotFillingUp
+        expr: >
+          pg_replication_slots_pg_wal_lsn_diff{slot_name="debezium_products"}
+          > on () group_left () 0.5 * max(pg_settings_max_slot_wal_keep_size_bytes)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: The replication slot holds {{ $value | humanize1024 }}B of log, more than half its limit
+          description: >-
+            At the limit Postgres drops the slot and changes are lost. Get Debezium and Kafka running
+            again ("make up"). If they run, look for a very long transaction in Postgres.
+
+      - alert: ReplicationSlotLost
+        expr: pg_replication_slots_wal_status{slot_name="debezium_products", wal_status="lost"} == 1
+        labels: { severity: critical }
+        annotations:
+          summary: Postgres has dropped log that Debezium had not read
+          description: >-
+            Changes are missing from the index and no restart brings them back. The local stack
+            has to start again with "make clean" and "make up", which deletes all its data.
+
+      # Either many events wait and their number does not fall, or a few wait and
+      # none of them is ever finished.
+      - alert: IndexerNotCatchingUp
+        expr: >
+          (
+            (
+              min_over_time(consumergroup:lag:events[3m]) > 1000
+              and delta(consumergroup:lag:events[3m]) >= 0
+            )
+            or
+            (
+              min_over_time(consumergroup:lag:events[3m]) > 0
+              and on (consumergroup)
+              sum by (consumergroup) (changes(kafka_consumergroup_current_offset{topic="cdc.public.products"}[3m])) == 0
+            )
+          )
+          and on (consumergroup) kafka_consumergroup_members > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.consumergroup }} is {{ $value }} events behind and not catching up"
+          description: >-
+            Read the indexer's output. If it reports that Elasticsearch is unavailable, bring that
+            back and the lag drains by itself. If there are no errors, start another indexer with
+            the same flags.
+
+      - alert: NoIndexerRunning
+        expr: >
+          (consumergroup:lag:events > 0 and on (consumergroup) kafka_consumergroup_members == 0)
+          or
+          (
+            sum(kafka_topic_partition_current_offset{topic="cdc.public.products"}) > 0
+            unless on () kafka_consumergroup_members{consumergroup=~"indexer-.+"}
+          )
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} events wait and no indexer reads them{{ with $labels.consumergroup }} in group {{ . }}{{ end }}"
+          description: >-
+            Start the indexer of that index with "make index". If one is running, read its output:
+            Kafka drops an indexer from the group that has been stuck in one batch for long, and takes
+            it back afterwards. While the reindexer still builds the index, wait for it. If the index
+            is retired, delete the consumer group.
+
+      - alert: NewDeadLetter
+        expr: >
+          sum(
+            kafka_topic_partition_current_offset{topic="cdc.public.products.dlq"}
+            - min_over_time(kafka_topic_partition_current_offset{topic="cdc.public.products.dlq"}[15m])
+          ) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} events of the last 15 minutes could not be indexed"
+          description: >-
+            Their documents stay as they were. The "error" header in cdc.public.products.dlq says
+            why. Correct the row in Postgres, and its next change is indexed as usual. The alert ends
+            15 minutes after the last such event.
+
+      # The window is shorter than "for": one old change on an otherwise idle
+      # index must not count twice.
+      - alert: SearchableDelayHigh
+        expr: >
+          histogram_quantile(0.9, sum by (index, le) (rate(indexer_commit_to_searchable_seconds_bucket[2m]))) > 10
+          or
+          max by (index) (indexer_searchable_pending_seconds) > 60
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "Changes take {{ $value | humanizeDuration }} to show up in searches of {{ $labels.index }}"
+          description: >-
+            After an outage, or on a new index, this ends once the indexer has caught up. Otherwise
+            compare the two delay panels. If the commit-to-indexed delay is high too, look at the lag. If
+            only this one is, Elasticsearch is slow to refresh or to search.
+
+      - alert: MonitoringSourceDown
+        expr: >
+          up{job=~"kafka|postgres"} == 0
+          or pg_up == 0
+          or (up{job="kafka"} == 1 unless on () kafka_brokers > 0)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: No metrics from {{ $labels.job }}
+          description: >-
+            The other alerts cannot see this part. Check with "docker compose -f
+            deploy/docker-compose.yml ps" that {{ $labels.job }} itself runs, then run "make monitoring".

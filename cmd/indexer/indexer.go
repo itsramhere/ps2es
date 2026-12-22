@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -16,7 +17,14 @@ import (
 	"elastic-proj/internal/transform"
 )
 
-const progressInterval = 10 * time.Second
+const (
+	progressInterval = 10 * time.Second
+	commitPause      = time.Second
+
+	// A broker that has just started may not know its topics yet. After this many
+	// commits in a row it does not know the topic because somebody deleted it.
+	unknownTopicLimit = 60
+)
 
 type stats struct {
 	events, indexed, superseded, deadLettered int
@@ -28,10 +36,12 @@ func (s stats) String() string {
 }
 
 type indexer struct {
-	cfg   config
-	kafka *kgo.Client
-	es    *esbulk.Client
-	stats stats
+	cfg     config
+	kafka   *kgo.Client
+	es      *esbulk.Client
+	metrics *metrics
+	sampler *sampler
+	stats   stats
 }
 
 // run handles one batch at a time until ctx ends. Stopping in the middle of a
@@ -73,8 +83,10 @@ func (ix *indexer) process(ctx context.Context, records []*kgo.Record) error {
 	if len(records) == 0 {
 		return nil
 	}
+	started := time.Now()
 	var ops []esbulk.Op
 	var sources []*kgo.Record // sources[i] is the event behind ops[i]
+	var commits []time.Time   // commits[i] is when Postgres committed it, if known
 	var deadLetters []*kgo.Record
 	reject := func(r *kgo.Record, reason string) {
 		log.Printf("dead letter: partition %d offset %d: %s", r.Partition, r.Offset, reason)
@@ -96,22 +108,34 @@ func (ix *indexer) process(ctx context.Context, records []*kgo.Record) error {
 		}
 		ops = append(ops, op)
 		sources = append(sources, r)
+		commits = append(commits, change.Committed)
 	}
 
 	results, err := ix.es.Write(ctx, ix.cfg.index, ops)
 	if err != nil {
 		return err
 	}
+	acknowledged := time.Now()
 	var indexed, superseded int
+	var candidates []sample
 	for i, result := range results {
 		switch result.Outcome {
 		case esbulk.Indexed:
 			indexed++
+			if !commits[i].IsZero() {
+				ix.metrics.indexedDelay.Observe(delay(commits[i], acknowledged))
+				candidates = append(candidates, sample{ops[i].ID, ops[i].Version, commits[i]})
+			}
 		case esbulk.Superseded:
 			superseded++
 		case esbulk.Rejected:
 			reject(sources[i], result.Reason)
 		}
+	}
+
+	if len(candidates) > 0 {
+		// Any one of them, because the last one has waited the least.
+		ix.sampler.offer(candidates[rand.IntN(len(candidates))])
 	}
 
 	if err := ix.kafka.ProduceSync(ctx, deadLetters...).FirstErr(); err != nil {
@@ -125,25 +149,53 @@ func (ix *indexer) process(ctx context.Context, records []*kgo.Record) error {
 	ix.stats.indexed += indexed
 	ix.stats.superseded += superseded
 	ix.stats.deadLettered += len(deadLetters)
+	ix.metrics.indexed.Add(float64(indexed))
+	ix.metrics.superseded.Add(float64(superseded))
+	ix.metrics.deadLettered.Add(float64(len(deadLetters)))
+	ix.metrics.batchDuration.Observe(time.Since(started).Seconds())
 	return nil
 }
 
-// commit must only be called once every record is resolved.
+// commit must only be called once every record is resolved. It waits for an
+// absent broker until ctx ends: the work is done, and giving up would only
+// repeat it. It does give up on a topic that stays unknown.
 func (ix *indexer) commit(ctx context.Context, records []*kgo.Record) error {
-	err := ix.kafka.CommitRecords(ctx, records...)
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, kerr.RebalanceInProgress),
-		errors.Is(err, kerr.IllegalGeneration),
-		errors.Is(err, kerr.UnknownMemberID):
-		// A long retry outlasted the group's patience. Whoever owns the
-		// partitions now reads these events again, which changes nothing.
-		log.Printf("offsets not committed, events will be read again: %v", err)
-		return nil
-	default:
-		return fmt.Errorf("commit offsets: %w", err)
+	for unknown := 0; ; {
+		err := ix.kafka.CommitRecords(ctx, records...)
+		switch {
+		case err == nil:
+			return nil
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case errors.Is(err, kerr.RebalanceInProgress),
+			errors.Is(err, kerr.IllegalGeneration),
+			errors.Is(err, kerr.UnknownMemberID):
+			// A long retry outlasted the group's patience. Whoever owns the
+			// partitions now reads these events again, which changes nothing.
+			log.Printf("offsets not committed, events will be read again: %v", err)
+			return nil
+		case errors.Is(err, kerr.UnknownTopicOrPartition), errors.Is(err, kerr.UnknownTopicID):
+			unknown++
+		default:
+			unknown = 0
+		}
+		if refused(err) || unknown == unknownTopicLimit {
+			return fmt.Errorf("commit offsets: %w", err)
+		}
+		log.Printf("offsets not committed, trying again: %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(commitPause):
+		}
 	}
+}
+
+// refused reports whether a broker answered with an error that no retry can
+// change. Anything else means that there was no usable answer.
+func refused(err error) bool {
+	answer, ok := errors.AsType[*kerr.Error](err)
+	return ok && !answer.Retriable
 }
 
 // toOp turns a change into a versioned write. A delete is a write too:

@@ -58,7 +58,16 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	es := esbulk.New(cfg.elasticsearch, cfg.batchBytes)
+	sampler := newSampler(cfg.elasticsearch, cfg.index)
+	metrics := newMetrics(cfg.index, es, sampler)
+	if listener := listenMetrics(cfg.metrics); listener != nil {
+		defer listener.Close()
+		go metrics.serve(listener)
+		go sampler.run(ctx)
+	}
 	if err := setup(ctx, cfg, es); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -66,7 +75,24 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 
-	kafka, err := kgo.NewClient(
+	kafka, err := newKafka(cfg)
+	if err != nil {
+		return err
+	}
+	defer kafka.CloseAllowingRebalance()
+
+	log.Printf("indexing %s into %s as group %s", cfg.topic, cfg.index, cfg.group)
+	ix := indexer{cfg: cfg, kafka: kafka, es: es, metrics: metrics, sampler: sampler}
+	start := time.Now()
+	err = ix.run(ctx)
+	log.Printf("stopped after %s: %s", time.Since(start).Round(time.Millisecond), ix.stats)
+	return err
+}
+
+// newKafka returns the client that reads the changes, commits their offsets and
+// writes the dead letters.
+func newKafka(cfg config) (*kgo.Client, error) {
+	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.brokers...),
 		kgo.ConsumeTopics(cfg.topic),
 		kgo.ConsumerGroup(cfg.group),
@@ -74,20 +100,16 @@ func run(ctx context.Context, cfg config) error {
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.SessionTimeout(sessionTimeout),
+		// setup has just used the same connection settings, so a broker that hangs
+		// up at once is going down or coming up, and does not refuse the client.
+		kgo.AlwaysRetryEOF(),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.ProducerBatchMaxBytes(maxDeadLetterBytes),
 	)
 	if err != nil {
-		return fmt.Errorf("kafka client: %w", err)
+		return nil, fmt.Errorf("kafka client: %w", err)
 	}
-	defer kafka.CloseAllowingRebalance()
-
-	log.Printf("indexing %s into %s as group %s", cfg.topic, cfg.index, cfg.group)
-	ix := indexer{cfg: cfg, kafka: kafka, es: es}
-	start := time.Now()
-	err = ix.run(ctx)
-	log.Printf("stopped after %s: %s", time.Since(start).Round(time.Millisecond), ix.stats)
-	return err
+	return client, nil
 }
 
 func setup(ctx context.Context, cfg config, es *esbulk.Client) error {

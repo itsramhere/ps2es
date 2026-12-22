@@ -122,6 +122,9 @@ func TestWriteRetriesOnlyFailedItems(t *testing.T) {
 	if want := []string{"a b c d e", "b d", "b"}; !reflect.DeepEqual(sentIDs(t, s), want) {
 		t.Errorf("requests held %q, want %q", sentIDs(t, s), want)
 	}
+	if n := c.Retries(); n != 2 {
+		t.Errorf("counted %d retries, want 2", n)
+	}
 }
 
 // sentIDs lists the document ids of each request.
