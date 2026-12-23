@@ -156,8 +156,9 @@ Changes of the two other tables go to `cdc.public.categories` and `cdc.public.br
 the key `{"code": "..."}` and the same settings. These tables have the usual replica
 identity, so `before` is absent unless the code itself changes.
 
-Do not use `pg_logical_emit_message` in this database. Debezium sends such messages to the
-topic `cdc.message`, which does not exist here, and stops at the first one.
+Debezium ignores messages that an application writes with `pg_logical_emit_message`
+(`message.prefix.exclude.list`). Otherwise it would send them to a topic that does not
+exist here, and stop at the first one.
 
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
 old documents in the index. Use `DELETE`, or run the reconciler with `-repair`

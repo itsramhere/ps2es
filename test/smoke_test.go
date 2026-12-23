@@ -81,6 +81,9 @@ func TestChangesReachKafka(t *testing.T) {
 		}
 	}
 
+	// Debezium has no topic for a message of an application, and would stop here.
+	exec(`SELECT pg_logical_emit_message(true, 'smoke', 'test')`)
+
 	// The fanout program relies on the key and the op of these events.
 	exec(`INSERT INTO categories (code, name) VALUES ($1, 'Smoke test')`, sku)
 	exec(`INSERT INTO brands (code, name) VALUES ($1, 'Smoke test')`, sku)
