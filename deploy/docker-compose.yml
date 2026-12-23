@@ -109,6 +109,11 @@ services:
       # The indexer creates its index with an explicit mapping. A write to a
       # missing index must fail, not create one with guessed types.
       action.auto_create_index: "-products*,+*"
+      # By default Elasticsearch places no new index on a disk that is 85 to 90% full,
+      # however much space is left. A write then waits for ever.
+      cluster.routing.allocation.disk.watermark.low: 2gb
+      cluster.routing.allocation.disk.watermark.high: 1gb
+      cluster.routing.allocation.disk.watermark.flood_stage: 500mb
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     ports:
       - "127.0.0.1:${ELASTICSEARCH_PORT:-9200}:9200"
