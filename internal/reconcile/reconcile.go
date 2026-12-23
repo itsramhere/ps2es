@@ -252,6 +252,9 @@ func (r *reconciler) repair(ctx context.Context, found []Finding) error {
 		}
 	}
 	for batch := range slices.Chunk(rows, touchBatch) {
+		if err := r.awaitRoom(ctx); err != nil {
+			return fmt.Errorf("the repair stopped early and can be run again: %w", err)
+		}
 		// A locked row is probably about to change anyway.
 		if _, err := products.Touch(ctx, r.db, batch); err != nil {
 			return err

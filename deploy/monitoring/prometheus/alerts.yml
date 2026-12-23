@@ -66,8 +66,9 @@ groups:
         annotations:
           summary: Postgres has dropped log that Debezium had not read
           description: >-
-            Changes are missing from the index and no restart brings them back. The local stack
-            has to start again with "make clean" and "make up", which deletes all its data.
+            Changes are missing from the index and no restart brings them back. Run "make up", which
+            starts what is down and then stops at the lost slot. Then run "make recover" while an
+            indexer is running. It makes a new slot, repairs the index and deletes no data.
 
       # Either many events wait and their number does not fall, or a few wait and
       # none of them is ever finished.

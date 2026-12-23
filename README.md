@@ -111,6 +111,7 @@ make clean   # stop, delete data
 | `make load` | Run the [load generator](REFERENCE.md#load-generator) |
 | `make reconcile` | [Compare](REFERENCE.md#reconciler) the index with the table |
 | `make reconcile ARGS="-repair"` | Check, repair, check again |
+| `make recover` | Replace a [lost replication slot](REFERENCE.md#a-lost-replication-slot) and repair the index |
 | `make reindex ARGS="..."` | [Build another index or switch to it](REFERENCE.md#reindexing) |
 | `make monitoring` | Start the [dashboard and alerts](REFERENCE.md#monitoring) |
 
@@ -159,7 +160,7 @@ make test          # unit tests, need no stack
 make test-alerts   # unit tests of the alert rules, need no stack
 make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 10 minutes or more
-make faults        # kills each part of the stack, about 27 minutes
+make faults        # kills each part of the stack, about 40 minutes
 make bench         # throughput and delay, about an hour
 ```
 
@@ -176,7 +177,8 @@ GitHub runs all but the last two on every push.
 - The index is behind the table, by about a second under normal load.
 - Changes of one transaction do not appear together.
 - `TRUNCATE` is not supported. Use `DELETE`, or run the reconciler with `-repair`.
-- If Debezium is away until Postgres has kept 2 GB of log, changes are lost to the pipeline.
+- If Debezium is away until Postgres has kept 2 GB of log, changes never reach Kafka. An
+  operator then has to run `make recover`, which repairs the index and deletes no data.
 - A new column needs code.
 - A changed category or brand reaches its products one after another, not all at once.
 - The change topics only grow, until `make clean`.

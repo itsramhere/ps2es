@@ -14,7 +14,7 @@ services:
       - -c
       - max_wal_senders=4
       # A dead connector cannot fill the disk. Past this cap the slot is
-      # invalidated and the data must be snapshotted again.
+      # invalidated, and "make recover" has to repair the index.
       - -c
       - max_slot_wal_keep_size=2GB
     environment:

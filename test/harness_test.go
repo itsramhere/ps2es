@@ -129,6 +129,18 @@ func within(t *testing.T, limit time.Duration, what string, check func() error) 
 	}
 }
 
+// fillLog makes Postgres write this many files of log. Each uses up 16 MiB of the
+// 2 GiB that a replication slot may hold back, however little is in it.
+func fillLog(t *testing.T, files int) {
+	t.Helper()
+	for range files {
+		for _, sql := range []string{`SELECT pg_create_restore_point('test')`, `SELECT pg_switch_wal()`} {
+			_, err := db.Exec(t.Context(), sql)
+			must(t, err)
+		}
+	}
+}
+
 var names atomic.Int64
 
 func uniqueName(prefix string) string {

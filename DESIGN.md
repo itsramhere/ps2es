@@ -111,7 +111,16 @@ replication slot has used half of the log that it may keep.
 **A repair goes the normal way.** The reconciler does not write product data to
 Elasticsearch. It touches the row, and the change goes through Debezium, Kafka and the
 indexer with a proper version. A direct write would need a second way to choose versions,
-and could race with the indexer. The price is that a repair needs a running pipeline.
+and could race with the indexer. The price is that a repair needs a running pipeline. Like
+`fanout`, it waits while the replication slot has used half of the log that it may keep.
+
+**A lost slot is replaced, and the index repaired.** When Postgres has dropped log that
+Debezium had not read, Debezium gets a new slot and does not copy the tables again. Copied
+rows would have version 1 and replace no document, and would say nothing about deleted
+rows. The reconciler starts once the new slot is there, so it sees in the rows every change
+that the slot does not deliver. A new index would also be right, but would need a second
+indexer and a switch, and would write every row instead of those that differ.
+[A lost replication slot](REFERENCE.md#a-lost-replication-slot) says how to do it.
 
 **A new index is copied from Postgres.** Replaying the topic would take longer the older
 the topic is, and copying the old index would copy its errors too. The new index gets its
@@ -126,8 +135,9 @@ argument.
   Kafka or Postgres means starting again with `make clean && make up`.
 - **`TRUNCATE` is not supported.** Debezium does not send it, so the documents stay. Use
   `DELETE`, or run the reconciler with `-repair` afterwards.
-- **A long outage of Debezium needs a new start.** After 2 GB of log, Postgres drops the
-  replication slot, and changes are lost to the pipeline. An alert fires at half of that.
+- **A long outage of Debezium needs `make recover`.** After 2 GB of log, Postgres drops the
+  replication slot, and the changes in between never reach Kafka. An alert fires at half of
+  that. The recovery repairs the index, but the change topic stays without these changes.
 - **A very large category blocks other changes.** Changes of categories and brands are
   passed on one after another in each `fanout`, at 500 products a second in all. The
   reconciler and the switch to another index wait for them.

@@ -138,7 +138,7 @@ large unchanged values are never replaced by a placeholder. The cost is more WAL
 
 Postgres keeps at most 2 GB of WAL for the replication slot
 (`max_slot_wal_keep_size`). If the connector is down long enough to exceed it,
-the slot is lost; run `make clean && make up`.
+the slot is lost. Read [what to do then](#a-lost-replication-slot).
 
 That limit counts everything written to Postgres, not only the changes to
 `products`, and Debezium confirms its position only when it receives something.
@@ -163,6 +163,41 @@ exist here, and stop at the first one.
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
 old documents in the index. Use `DELETE`, or run the reconciler with `-repair`
 afterwards.
+
+### A lost replication slot
+
+When a slot is lost, Postgres has dropped changes that Debezium had not read. They never
+reach Kafka, and Debezium does not start again by itself. The same is true if somebody has
+dropped the slot. `make up` then stops with an error, because going on would hide that
+changes are missing. To repair the index:
+
+```sh
+make up        # start what is down; ends with the error
+make index     # in another terminal, if no indexer is running; the same for make fanout
+make recover   # make a new slot, then compare every row with its document and repair
+```
+
+`make recover` deletes no data. Searches and writes can go on, and searches become correct
+step by step. It does this:
+
+1. Only if the slot is lost or missing: stop the connector, drop the slot, delete the
+   connector's offsets, and start it with `snapshot.mode=no_data`. Debezium makes a new slot
+   and reads on from there.
+2. The same as `make up` does for the connector, which also puts `connector.json` back.
+3. [`make reconcile ARGS="-repair"`](#reconciler). `make recover` passes its own `ARGS` on.
+
+If it fails or is interrupted, run it again. It continues from the state it finds. After
+step 2 `make up` succeeds again, although the index is not repaired yet. If step 3 ends with
+`unsettled` rows, they changed too often to judge, which is normal under load. Run it again,
+or check later with `make reconcile`.
+
+- **Other indices** need the repair too. Run `make reconcile ARGS="-repair -index X"` for
+  each.
+- **The change topic** stays without the changes that were lost. An index that is filled
+  later [by replaying it](#index-and-alias) needs a repair.
+- **Open transactions.** Postgres makes a new slot only when all transactions that were
+  writing at that moment have ended. If that takes over 2 minutes, `make recover` fails. End
+  them and run it again.
 
 ## Indexer
 
@@ -235,6 +270,11 @@ refill a lost one by replaying the topic, stop its indexers and delete the group
 docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \
   --bootstrap-server localhost:19092 --delete --group indexer-products_v1
 ```
+
+If a [replication slot was ever lost](#a-lost-replication-slot), the topic lacks some
+changes, and the index then shows rows that were deleted. Run
+`make reconcile ARGS="-repair"` once the indexer has caught up. An index that the reindexer
+builds does not have this problem.
 
 ### Dead letters
 
@@ -362,6 +402,11 @@ The reconciler never writes product data to Elasticsearch. It touches the row wi
 `UPDATE products SET id = id`, which changes no column, `updated_at` included, but
 makes Debezium send the row again. The indexer then writes the document. A row that
 another transaction has locked is skipped.
+
+Before each 100 rows it waits while over half of the 2 GB of log that Postgres may keep for
+the replication slot is in use, as [`fanout`](#fanout) does. If none of that log becomes
+free for `-settle-timeout`, because Debezium is stuck or a transaction stays open, it stops
+with exit code 3. The rows touched so far are repaired. Run it again for the rest.
 
 An orphan gets a tombstone at its version plus one. A later change to that id has a
 much higher version, so it still wins.
@@ -614,7 +659,7 @@ brands wait for it.
 |---|---|---|
 | `DebeziumNotReading` | Nothing has read the replication slot for a minute, or it does not exist. Changes wait in Postgres. | Read the log of `connect`, then `make up`, which restarts a failed connector. |
 | `ReplicationSlotFillingUp` | The slot keeps more than half of the 2 GB it may keep. | The same, and check that Kafka runs. If both do, look for a very long transaction in Postgres. |
-| `ReplicationSlotLost` | Postgres dropped log that Debezium had not read. Changes are missing. | `make clean && make up`. This deletes all data. |
+| `ReplicationSlotLost` | Postgres dropped log that Debezium had not read. Changes are missing. | `make up`, then `make recover`. This deletes no data. Read [a lost replication slot](#a-lost-replication-slot). |
 | `IndexerNotCatchingUp` | An indexer runs, but over 1000 events wait and they do not get fewer, or some wait and none is finished. | Read the indexer's output. If Elasticsearch is unavailable, bring it back. Otherwise start another indexer. |
 | `NoIndexerRunning` | Events have waited for 2 minutes and no indexer is in the group, or none has ever run. | `make index`, for that index. If one runs, read its output: Kafka drops an indexer that is stuck in one batch, for example while Elasticsearch is away, once another one joins or leaves. It returns by itself. For a retired index, [delete its group](#reindexing). While the reindexer builds an index, wait. |
 | `DetailsNotPassedOn` | A change of a category or brand has waited for over 10 minutes. Searches show its old name. | `make fanout`. If it runs, read its output: it can be busy with a very large category, wait for a locked product, or have paused because the replication slot is filling up. |
@@ -629,7 +674,7 @@ make test          # unit tests, need no stack
 make test-alerts   # unit tests of the alert rules, need no stack
 make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 10 minutes or more
-make faults        # kills each part of the stack, about 27 minutes
+make faults        # kills each part of the stack, about 40 minutes
 ```
 
 `.github/workflows/ci.yml` runs the first four on every push, with the race detector and
@@ -644,7 +689,7 @@ or a long load, start with `make clean && make up`.
 ## Fault tests
 
 ```sh
-make faults                                     # about 27 minutes
+make faults                                     # about 40 minutes
 make faults ARGS="-run TestKafkaRestart"        # one of them
 make faults ARGS="-run TestElasticsearchOutage -args -outage 5m"
 ```
@@ -652,7 +697,10 @@ make faults ARGS="-run TestElasticsearchOutage -args -outage 5m"
 **These tests stop and kill the containers of this stack.** Do not use the stack
 for anything else meanwhile, and stop your own indexers and `fanout` first. Each test starts what
 it took down, even if it fails, and `make faults` ends with `make up`. If you
-interrupt it, run `make up` yourself.
+interrupt it, run `make up` yourself, and `make recover` if that asks for it.
+
+The tests of a lost slot write 2.2 GB of log to Postgres. An index of your own misses the
+changes of their rows afterwards. Run `make reconcile ARGS="-repair"` for it.
 
 Every test changes rows all the time, also during the fault, and renames a category or
 brand every second, which a `fanout` passes on. It ends by comparing
@@ -668,6 +716,9 @@ every row with its document, and then the reconciler must report exit code 0.
 | Postgres is stopped, or killed | Debezium connects again, for heartbeats too. |
 | Postgres is stopped, or killed, while `fanout` is in the middle of a category | `fanout` and the indexer wait and go on by themselves. |
 | `fanout` is killed and replaced, 5 times | No product is left out. |
+| Debezium is stopped until its slot is lost, or its slot is dropped | `make up` refuses. The index is wrong until `make recover`, which repairs it while rows keep changing. |
+| `make recover` is killed at 5 points, one after another | `make up` refuses until there is a new slot and the settings are back. The next `make recover` finishes the work. |
+| `make recover` runs although nothing is wrong | Debezium keeps its connection to the slot, and no document is written. |
 | A malformed event | It becomes a dead letter, the metrics and `NewDeadLetter` show it, and other events go on. |
 
 `-outage` sets the shortest length for Elasticsearch, Debezium and Kafka. From 4 minutes

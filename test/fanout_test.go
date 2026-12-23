@@ -312,11 +312,7 @@ func TestFanoutPausesWhileSlotIsFull(t *testing.T) {
 	c := newCategory(t, "old", 1)
 	fanout := startFanout(t, "-slot", slot)
 	waitPassedOn(t)
-	// Each switch uses up a file of 16 MiB, of the 2 GiB that a slot may hold back.
-	for range 80 {
-		exec(`SELECT pg_create_restore_point('test')`)
-		exec(`SELECT pg_switch_wal()`)
-	}
+	fillLog(t, 80)
 	c.rename("new")
 	eventually(t, "the pause", func() error {
 		if !strings.Contains(fanout.output.String(), "paused") {

@@ -19,14 +19,18 @@ HOST_NETWORK ?= $(filter Linux,$(shell uname))
 COMPOSE_ALL := $(COMPOSE) -f deploy/monitoring.yml $(if $(HOST_NETWORK),-f deploy/monitoring.linux.yml)
 PROMETHEUS_IMAGE = $(shell $(COMPOSE_ALL) config --images prometheus)
 
-# Extra flags for load, index, fanout, reconcile or reindex, e.g. make load ARGS="-rate 500 -duration 1m"
+# Extra flags for load, index, fanout, reconcile, recover or reindex, e.g. make load ARGS="-rate 500 -duration 1m"
 ARGS ?=
 
-.PHONY: up down clean monitoring load index fanout reconcile reindex test test-alerts smoke integration faults bench
+.PHONY: up recover down clean monitoring load index fanout reconcile reindex test test-alerts smoke integration faults bench
 
 up: ## Start the stack and wait until the connector is streaming
 	COMPOSE_IGNORE_ORPHANS=true $(COMPOSE) up -d --wait --wait-timeout 300
 	./deploy/setup-cdc.sh
+
+recover: ## Replace a lost replication slot and repair the index; deletes nothing
+	./deploy/setup-cdc.sh --recover
+	go run ./cmd/reconciler -repair $(ARGS)
 
 down: ## Stop the stack and its monitoring, keeping data
 	$(COMPOSE_ALL) down
@@ -70,7 +74,7 @@ integration: ## Indexer, reconciler and reindexer tests against the running stac
 	go test -tags integration -count=1 -v -timeout 30m ./test
 
 faults: monitoring ## Kill and restart each part of the stack under load; stops its containers
-	go test -tags faults -count=1 -v -timeout 60m ./test $(ARGS); status=$$?; $(MAKE) up && exit $$status
+	go test -tags faults -count=1 -v -timeout 90m ./test $(ARGS); status=$$?; $(MAKE) up && exit $$status
 
 bench: ## Throughput and delay; ARGS="-args -quick" for a short run
 	go test -tags bench -count=1 -v -timeout 4h ./test $(ARGS)

@@ -13,8 +13,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // expectNoFalseAlarm allows rows that changed too often to judge.
@@ -361,6 +364,90 @@ func TestReconcile(t *testing.T) {
 		}
 	})
 	p.stop()
+	fanout.stop()
+}
+
+// The touches of a repair must not add to the log while Debezium is far behind. This
+// slot has a reader that confirms everything, but two open transactions keep it full.
+func TestRepairWaitsWhileSlotIsFull(t *testing.T) {
+	tg := newTarget(t, topic)
+	c := newCatalogue(t, tg)
+	missing := c.add()
+	fanout := startFanout(t)
+	reindex(t, done, "build", tg)
+	indexer := start(t, tg)
+	waitPassedOn(t)
+	waitDrained(t, tg)
+	c.waitIndexed(missing, true)
+
+	slot := strings.ToLower(uniqueName("slot"))
+	_, err := db.Exec(t.Context(), `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, slot)
+	must(t, err)
+	t.Cleanup(func() {
+		if _, err := db.Exec(context.Background(), `SELECT pg_drop_replication_slot($1)`, slot); err != nil {
+			t.Error(err)
+		}
+	})
+	open := func() pgx.Tx {
+		t.Helper()
+		// Postgres can free the log only up to such a record.
+		_, err := db.Exec(t.Context(), `SELECT pg_log_standby_snapshot()`)
+		must(t, err)
+		tx, err := db.Begin(t.Context())
+		must(t, err)
+		t.Cleanup(func() { tx.Rollback(context.Background()) }) // fails if it has ended
+		_, err = tx.Exec(t.Context(), `SELECT pg_logical_emit_message(true, 'test', '')`)
+		must(t, err)
+		return tx
+	}
+	first := open()
+	fillLog(t, 1)
+	second := open()
+	fillLog(t, 80)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		for ctx.Err() == nil {
+			for _, sql := range []string{`SELECT pg_log_standby_snapshot()`, `SELECT pg_replication_slot_advance('` + slot + `', pg_current_wal_lsn())`} {
+				if _, err := db.Exec(context.Background(), sql); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
+	t.Cleanup(func() { cancel(); reader.Wait() })
+
+	c.remove(missing)
+	before := c.snapshot(missing)
+	expectUntouched := func() {
+		t.Helper()
+		if after := c.snapshot(missing); !reflect.DeepEqual(after, before) {
+			t.Errorf("the repair touched a row although the slot was full:\n%.2000v\n%.2000v", before, after)
+		}
+	}
+	v := reconcile(t, tg, "-repair", "-slot", slot, "-settle-timeout", "3s")
+	if v.code != undetermined || !strings.Contains(v.output, "room in replication slot "+slot) {
+		t.Errorf("exit code %d, want %d and a message about the slot", v.code, undetermined)
+	}
+	expectUntouched()
+
+	// It waits longer than its timeout, because after a part of it there is progress.
+	repair := launch(t, reconcilerBinary, "-elasticsearch", elasticsearchURL, "-topic", tg.topic, "-index", tg.index, "-group", tg.group,
+		"-repair", "-slot", slot, "-settle-timeout", "10s")
+	time.Sleep(8 * time.Second)
+	must(t, first.Rollback(t.Context()))
+	time.Sleep(8 * time.Second)
+	mustRun(t, repair)
+	expectUntouched()
+	must(t, second.Rollback(t.Context()))
+	if out, err := repair.wait(); err != nil {
+		t.Errorf("the repair with room in the slot: %v\n%s", err, out)
+	}
+	c.waitIndexed(missing, true)
+	indexer.stop()
 	fanout.stop()
 }
 

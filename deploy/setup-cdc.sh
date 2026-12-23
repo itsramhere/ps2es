@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 # Creates the topics and the newer tables, registers the connector and waits until it is
 # streaming. Safe to run any number of times.
+#
+# With --recover it also replaces a replication slot that is lost or missing. The changes
+# in between never reach Kafka, so the reconciler has to repair the index afterwards.
+# "make recover" does both. If it stops at any point, run it again.
 set -euo pipefail
+
+RECOVER=
+case "$*" in
+"") ;;
+--recover) RECOVER=1 ;;
+*)
+    echo "usage: $0 [--recover]" >&2
+    exit 2
+    ;;
+esac
 
 cd "$(dirname "$0")"
 
@@ -17,7 +31,115 @@ TIMEOUT_SECONDS=120
 
 compose() { docker compose -f docker-compose.yml "$@"; }
 kafka_configs() { compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:19092 "$@"; }
+postgres() { compose exec -T postgres psql -U postgres -d catalog -v ON_ERROR_STOP=1 "$@"; }
 kafka_topics() { compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 "$@"; }
+
+# good, lost if Postgres has dropped log that Debezium had not read, or missing.
+slot_state() {
+    postgres -tAc "SELECT coalesce((SELECT CASE wal_status WHEN 'lost' THEN 'lost' ELSE 'good' END
+        FROM pg_replication_slots WHERE slot_name = '$SLOT'), 'missing')"
+}
+
+# connector METHOD PATH [CURL OPTION...] sends one request about the connector.
+connector() { curl -fsS -X "$1" "$CONNECT_URL/connectors/$CONNECTOR/$2" "${@:3}"; }
+
+# about PATH prints what Connect says about the connector, {} if there is none.
+about() {
+    local answer
+    answer=$(curl -sS -w '\n%{http_code}' "$CONNECT_URL/connectors/$CONNECTOR/$1") || return
+    case "${answer##*$'\n'}" in
+    200) echo "${answer%$'\n'*}" ;;
+    404) echo '{}' ;;
+    *)
+        echo "Kafka Connect, $1 of $CONNECTOR: $answer" >&2
+        return 1
+        ;;
+    esac
+}
+connector_state() { about status | jq -r '.connector.state // "missing"'; }
+offset_count() { about offsets | jq '.offsets // [] | length'; }
+snapshot_mode() { about config | jq -r '."snapshot.mode" // "none"'; }
+
+# configure takes the settings from its input. It creates the connector or updates it in
+# place. A stopped one stays stopped.
+configure() { connector PUT config -H 'Content-Type: application/json' --data @- >/dev/null; }
+
+# Also restarts what failed earlier, for example while Postgres was down.
+start_connector() {
+    connector PUT resume
+    connector POST 'restart?includeTasks=true&onlyFailed=true' >/dev/null 2>&1 || true
+}
+
+is_running() {
+    about status 2>/dev/null |
+        jq -e '.connector.state == "RUNNING" and (.tasks | length > 0) and all(.tasks[]; .state == "RUNNING")' >/dev/null
+}
+
+# A RUNNING task may still be starting up. An active replication slot shows that
+# it is really reading from Postgres.
+is_streaming() {
+    is_running && [[ "$(postgres -tAc \
+        "SELECT active FROM pg_replication_slots WHERE slot_name = '$SLOT'")" == "t" ]]
+}
+
+has_streamed() { is_streaming && [[ "$(offset_count)" -gt 0 ]]; }
+
+is_stopped() { about status | jq -e '.connector.state == "STOPPED" and .tasks == []' >/dev/null; }
+
+# Postgres refuses to drop a slot whose reader it still believes to be there.
+drop_slot() {
+    postgres -tAc "SELECT pg_drop_replication_slot(slot_name)
+        FROM pg_replication_slots WHERE slot_name = '$SLOT' AND NOT active" >/dev/null &&
+        [[ "$(slot_state)" == missing ]]
+}
+
+# wait_until WHAT COMMAND repeats the command until it succeeds.
+wait_until() {
+    local deadline=$((SECONDS + TIMEOUT_SECONDS))
+    until "$2"; do
+        if ((SECONDS >= deadline)); then
+            echo "$1: not after ${TIMEOUT_SECONDS}s. The connector's status:" >&2
+            connector GET status >&2 || true
+            echo >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
+stop_connector() {
+    connector PUT stop
+    wait_until "connector stopped" is_stopped
+}
+
+# replace_slot leaves a connector that makes its own new slot and reads on from there.
+# Copying the tables first ("initial") would be of no use: a copied row has version 1 and
+# replaces no document. Debezium refuses to start with offsets from before its slot.
+replace_slot() {
+    local state
+    state=$(connector_state)
+    if [[ "$state" != missing ]]; then
+        stop_connector
+    fi
+    wait_until "slot $SLOT dropped" drop_slot
+    if [[ "$state" != missing ]]; then
+        connector DELETE offsets >/dev/null
+    fi
+    jq '."snapshot.mode" = "no_data"' connector.json | configure
+}
+
+# Going on would hide that changes are missing. A first start has neither slot nor offsets.
+slot=$(slot_state)
+if [[ -z "$RECOVER" ]]; then
+    state=$(connector_state)
+    offsets=$(offset_count)
+    mode=$(snapshot_mode)
+    if [[ "$slot" == lost || "$slot" == missing && "$offsets" -gt 0 || "$state" == STOPPED || "$mode" == no_data ]]; then
+        echo "replication slot $SLOT is $slot, and connector $CONNECTOR is $state with snapshot.mode=$mode." >&2
+        echo "Changes can be missing from Elasticsearch. Start an indexer and run 'make recover', which deletes no data." >&2
+        exit 1
+    fi
+fi
 
 # The topics are created here, not by auto-creation, so the partition count is
 # fixed before the first event. Changing it later would move keys between
@@ -47,36 +169,26 @@ kafka_topics --create --if-not-exists --topic "$HEARTBEAT_TOPIC" --partitions 1 
 kafka_configs --alter --topic "$HEARTBEAT_TOPIC" --add-config retention.ms=3600000,segment.ms=3600000
 
 for migration in ../migrations/002_heartbeat.sql ../migrations/003_categories_brands.sql; do
-    compose exec -T postgres psql -U postgres -d catalog -q -v ON_ERROR_STOP=1 <"$migration"
+    postgres -q <"$migration"
 done
 
-# PUT creates the connector or updates it in place.
-curl -fsS -X PUT -H 'Content-Type: application/json' \
-    --data @connector.json "$CONNECT_URL/connectors/$CONNECTOR/config" >/dev/null
-
-is_running() {
-    curl -fsS "$CONNECT_URL/connectors/$CONNECTOR/status" 2>/dev/null |
-        jq -e '.connector.state == "RUNNING" and (.tasks | length > 0) and all(.tasks[]; .state == "RUNNING")' >/dev/null
-}
-
-# A RUNNING task may still be starting up. An active replication slot shows that
-# it is really reading from Postgres.
-is_streaming() {
-    [[ "$(compose exec -T postgres psql -U postgres -d catalog -tAc \
-        "SELECT active FROM pg_replication_slots WHERE slot_name = '$SLOT'")" == "t" ]]
-}
-
-# Restart anything that failed earlier, for example while Postgres was down.
-curl -fsS -X POST "$CONNECT_URL/connectors/$CONNECTOR/restart?includeTasks=true&onlyFailed=true" >/dev/null 2>&1 || true
-
-deadline=$((SECONDS + TIMEOUT_SECONDS))
-until is_running && is_streaming; do
-    if ((SECONDS >= deadline)); then
-        echo "connector not streaming after ${TIMEOUT_SECONDS}s:" >&2
-        curl -sS "$CONNECT_URL/connectors/$CONNECTOR/status" >&2 || true
-        echo >&2
-        exit 1
+if [[ -n "$RECOVER" ]]; then
+    if [[ "$slot" != good ]]; then
+        echo "replication slot $SLOT is $slot, replacing it"
+        replace_slot
     fi
-    sleep 2
-done
+    # Also true if an earlier recovery ended here. With connector.json but no offsets,
+    # Debezium would copy the tables. The stop makes sure that the task seen below is
+    # not the one with the old settings.
+    mode=$(snapshot_mode)
+    if [[ "$mode" == no_data ]]; then
+        start_connector
+        wait_until "streaming from a new slot, which first waits for open transactions to end" has_streamed
+        stop_connector
+    fi
+fi
+
+configure <connector.json
+start_connector
+wait_until "connector streaming" is_streaming
 echo "connector $CONNECTOR is RUNNING and streaming into ${CHANGE_TOPICS[*]} ($PARTITIONS partitions each)"
