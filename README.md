@@ -6,7 +6,10 @@ Keeps an Elasticsearch index in step with a Postgres table of products, using ch
 capture: Debezium reads the Postgres log, Kafka carries the changes, and an indexer written
 in Go writes them to Elasticsearch.
 
-![A product is inserted, repriced and deleted in Postgres, and an Elasticsearch search follows each change](assets/demo.gif)
+![Animation of the pipeline: a new lamp and then its new price are saved in Postgres and show up in an Elasticsearch search, and after their category is renamed, all three lamps in the results show the new name](assets/demo.gif)
+
+<sub>A change saved in Postgres reaches Elasticsearch searches. When a category is renamed,
+`fanout` updates its products, so that all of their documents get the new name.</sub>
 
 ## Features
 
@@ -49,8 +52,9 @@ flowchart LR
 2. The `indexer` writes the changes to Elasticsearch in batches, with the log position of
    each change as the document's version. It adds the names and descriptions of category
    and brand, which it reads from Postgres. To scale, start more of them.
-3. When a category or brand changes, `fanout` touches each of its products, so that their
-   documents are written again.
+3. When a category or brand changes, `fanout` updates each of its products without changing
+   any value. Debezium sends these products again, and the indexer writes their documents
+   with the new name.
 4. Searches go through the alias `products_read`, which hides deleted products.
 5. The `reconciler` checks the index against the table, and the `reindexer` replaces the
    index. `loadgen` makes test traffic.
@@ -78,7 +82,8 @@ Search through the alias:
 curl -s 'localhost:9200/products_read/_search?q=category:toys&size=3' | jq
 ```
 
-Rename a category, and its products are found under the new name:
+Rename a category, and its products are found under the new name. Keep `make index` and
+`make fanout` running, and run `make load` once first, which creates the category `toys`:
 
 ```sh
 docker compose -f deploy/docker-compose.yml exec postgres \
