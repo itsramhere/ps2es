@@ -9,30 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // answerTimeout bounds one Elasticsearch call with its retries. It is longer
 // than the minute Elasticsearch itself waits for an unavailable shard.
 const answerTimeout = 2 * time.Minute
-
-// addXmins records the xmin of each row that exists.
-func (r *reconciler) addXmins(ctx context.Context, ids []int64, xmins map[int64]uint32) error {
-	rows, err := r.db.Query(ctx, `SELECT id, xmin FROM products WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return fmt.Errorf("read row versions: %w", err)
-	}
-	var id int64
-	var xmin uint32
-	if _, err := pgx.ForEachRow(rows, []any{&id, &xmin}, func() error {
-		xmins[id] = xmin
-		return nil
-	}); err != nil {
-		return fmt.Errorf("read row versions: %w", err)
-	}
-	return nil
-}
 
 func (r *reconciler) logPosition(ctx context.Context) (int64, error) {
 	var lsn int64
@@ -41,19 +22,6 @@ func (r *reconciler) logPosition(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("read log position: %w", err)
 	}
 	return lsn, nil
-}
-
-// touch updates rows without changing them, so that each emits a new event. A
-// locked row is left out: whoever holds it is probably about to change it, and
-// waiting could block or deadlock the application.
-func (r *reconciler) touch(ctx context.Context, ids []int64) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE products SET id = id
-		WHERE id IN (SELECT id FROM products WHERE id = ANY($1) FOR NO KEY UPDATE SKIP LOCKED)`, ids)
-	if err != nil {
-		return fmt.Errorf("touch rows: %w", err)
-	}
-	return nil
 }
 
 // call sends one request to Elasticsearch and decodes a successful answer.

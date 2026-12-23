@@ -8,6 +8,7 @@ package reconcile
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -159,12 +160,12 @@ func (r *reconciler) scan(ctx context.Context, report *Report) ([]int64, error) 
 				report.Found = append(report.Found, Finding{ID: docID, Class: ForeignID})
 			}
 		}
-		xmins := map[int64]uint32{}
-		if err := r.addXmins(ctx, ids, xmins); err != nil {
+		versions, err := products.Versions(ctx, r.db, ids)
+		if err != nil {
 			return err
 		}
 		for _, id := range ids {
-			if xmins[id] == 0 {
+			if !versions[id].Exists() {
 				suspects = append(suspects, id)
 			}
 		}
@@ -182,11 +183,13 @@ func (r *reconciler) scan(ctx context.Context, report *Report) ([]int64, error) 
 func (r *reconciler) confirm(ctx context.Context, ids []int64) (found []Finding, unsettled []int64, err error) {
 	for round := 0; round < maxRounds && len(ids) > 0; round++ {
 		// The order of these reads is what makes judge correct.
-		before := map[int64]uint32{}
+		before := map[int64]products.Version{}
 		for chunk := range slices.Chunk(ids, r.cfg.PageSize) {
-			if err := r.addXmins(ctx, chunk, before); err != nil {
+			versions, err := products.Versions(ctx, r.db, chunk)
+			if err != nil {
 				return nil, nil, err
 			}
+			maps.Copy(before, versions)
 		}
 		settled, err := r.logPosition(ctx)
 		if err != nil {
@@ -249,7 +252,8 @@ func (r *reconciler) repair(ctx context.Context, found []Finding) error {
 		}
 	}
 	for batch := range slices.Chunk(rows, touchBatch) {
-		if err := r.touch(ctx, batch); err != nil {
+		// A locked row is probably about to change anyway.
+		if _, err := products.Touch(ctx, r.db, batch); err != nil {
 			return err
 		}
 	}

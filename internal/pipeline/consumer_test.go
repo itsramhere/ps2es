@@ -1,4 +1,4 @@
-package main
+package pipeline
 
 import (
 	"errors"
@@ -51,16 +51,12 @@ func TestBrokerThatHangsUpIsRetryable(t *testing.T) {
 		}
 	}()
 
-	cfg, err := parseConfig([]string{"-brokers", broker.Addr().String()}, func(string) string { return "" }, io.Discard)
+	consumer, err := NewConsumer([]string{broker.Addr().String()}, "group", "dlq", []string{"topic"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := newKafka(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.CloseAllowingRebalance()
-	_, err = kadm.NewClient(client).BrokerMetadata(t.Context())
+	defer consumer.Close()
+	_, err = kadm.NewClient(consumer.kafka).BrokerMetadata(t.Context())
 	if _, ok := errors.AsType[*kgo.ErrFirstReadEOF](err); !ok {
 		t.Fatalf("got %v, want the error of a connection closed at once", err)
 	}

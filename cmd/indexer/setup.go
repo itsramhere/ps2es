@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 
@@ -13,21 +14,6 @@ import (
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/transform"
 )
-
-// checkTopics fails if a topic is missing. The broker does not create topics,
-// and a consumer of a missing topic would wait silently.
-func checkTopics(ctx context.Context, admin *kadm.Client, topics ...string) error {
-	found, err := admin.ListTopics(ctx, topics...)
-	if err != nil {
-		return fmt.Errorf("list topics: %w", err)
-	}
-	for _, topic := range topics {
-		if err := found[topic].Err; err != nil || !found.Has(topic) {
-			return fmt.Errorf("topic %s is not available (has 'make up' run?): %v", topic, err)
-		}
-	}
-	return nil
-}
 
 // hasCommitted reports whether the group has already consumed part of the topic.
 func hasCommitted(ctx context.Context, admin *kadm.Client, group, topic string) (bool, error) {
@@ -57,7 +43,16 @@ func ensureIndex(ctx context.Context, es *esbulk.Client, index, alias, group str
 	if err != nil {
 		return err
 	}
-	if !exists {
+	if exists {
+		missing, err := esindex.MissingFields(ctx, es, index, transform.Index)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("index %s was made for an older version of the documents, its mapping has no %s: "+
+				"build another index with the reindexer and move the alias to it", index, strings.Join(missing, ", "))
+		}
+	} else {
 		if committed {
 			return fmt.Errorf("index %s is missing but group %s has already consumed events: "+
 				"continuing would leave the index permanently incomplete. "+

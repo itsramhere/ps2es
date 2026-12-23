@@ -11,8 +11,8 @@ import (
 )
 
 func TestParseMix(t *testing.T) {
-	got, err := parseMix("insert=1, update=2,reinsert=4")
-	if want := (mix{1, 2, 0, 4}); err != nil || got != want {
+	got, err := parseMix("insert=1, update=2,reinsert=4,details=3")
+	if want := (mix{1, 2, 0, 4, 3}); err != nil || got != want {
 		t.Fatalf("got %v, %v; want %v", got, err, want)
 	}
 	for _, bad := range []string{"", "insert", "upsert=1", "insert=-1", "insert=x", "insert=1,insert=2", "insert=1.5", "insert=2000000"} {
@@ -44,7 +44,7 @@ func TestParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.dsn != "postgres://default" || c.workers != 4 || c.duration != 30*time.Second || c.mix != (mix{40, 40, 10, 10}) {
+	if c.dsn != "postgres://default" || c.workers != 4 || c.duration != 30*time.Second || c.mix != (mix{40, 40, 10, 10, 0}) {
 		t.Errorf("unexpected defaults: %+v", c)
 	}
 
@@ -80,6 +80,13 @@ func TestNextNeedsARow(t *testing.T) {
 	w.ids = []int64{7}
 	if op, i := w.next(); op != opDelete || i != 0 {
 		t.Errorf("with one row: got %s index %d, want delete index 0", op, i)
+	}
+}
+
+func TestDetailsNeedNoRow(t *testing.T) {
+	w := &worker{rand: rand.New(rand.NewPCG(1, 1)), mix: mix{opDetails: 1}}
+	if op, _ := w.next(); op != opDetails {
+		t.Errorf("got %s, want details", op)
 	}
 }
 

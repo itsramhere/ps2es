@@ -122,3 +122,44 @@ func TestParsePermanentErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestParseReference(t *testing.T) {
+	const key = `{"code":"t\u00f6ys \"&\""}`
+	for _, tt := range []struct {
+		value   string
+		updated bool
+	}{
+		{`{"op":"u","before":null,"after":{"code":"ignored"}}`, true},
+		{`{"op":"c","after":{}}`, false},
+		{`{"op":"d","before":{}}`, false},
+		{`{"op":"r","after":{}}`, false},
+	} {
+		code, updated, err := ParseReference([]byte(key), []byte(tt.value))
+		if err != nil || code != `töys "&"` || updated != tt.updated {
+			t.Errorf("%s: got %q %t %v, want updated=%t", tt.value, code, updated, err, tt.updated)
+		}
+	}
+	if _, updated, err := ParseReference([]byte(key), nil); updated || err != nil {
+		t.Errorf("tombstone: updated=%t err=%v, want neither", updated, err)
+	}
+	for _, code := range []string{``, `{"code":""}`} {
+		if got, _, err := ParseReference([]byte(code), []byte(`{"op":"u"}`)); (err == nil) != (code != "") || got != "" {
+			t.Errorf("key %q: got %q, %v; only an empty code is one", code, got, err)
+		}
+	}
+	for _, tt := range []struct{ key, value string }{
+		{"oops", `{"op":"u"}`},
+		{`{"id":1}`, `{"op":"u"}`},
+		{`{"code":null}`, `{"op":"u"}`},
+		{`{"code":1}`, `{"op":"u"}`},
+		{`{"code":"a\u0000b"}`, `{"op":"u"}`},
+		{key, ""},
+		{key, "{oops"},
+		{key, "null"},
+		{key, `{"op":"x"}`},
+	} {
+		if code, updated, err := ParseReference([]byte(tt.key), []byte(tt.value)); err == nil {
+			t.Errorf("%s = %s: got %q %t, want an error", tt.key, tt.value, code, updated)
+		}
+	}
+}

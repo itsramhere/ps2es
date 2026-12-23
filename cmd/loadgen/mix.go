@@ -14,10 +14,11 @@ const (
 	opUpdate
 	opDelete
 	opReinsert // delete a row, then insert it again under the same primary key
+	opDetails  // change the name or description of a category or brand
 	numOperations
 )
 
-var operationNames = [numOperations]string{"insert", "update", "delete", "reinsert"}
+var operationNames = [numOperations]string{"insert", "update", "delete", "reinsert", "details"}
 
 func (o operation) String() string { return operationNames[o] }
 

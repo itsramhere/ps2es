@@ -1,5 +1,5 @@
 // Command loadgen makes inserts, updates, deletes and delete-then-reinserts in
-// the products table.
+// the products table. On request it also changes categories and brands.
 //
 // The seed fixes each worker's choices for a given starting table. Which worker
 // gets which time slot, and so the overall order, still varies between runs.
@@ -61,6 +61,9 @@ func run(ctx context.Context, cfg config, out io.Writer) error {
 	}
 	defer db.Close()
 
+	if err := createDetails(ctx, db); err != nil {
+		return err
+	}
 	ids, err := existingIDs(ctx, db, 100_000)
 	if err != nil {
 		return fmt.Errorf("read existing ids: %w", err)

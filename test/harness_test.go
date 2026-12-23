@@ -42,6 +42,7 @@ var (
 	reconcilerBinary string
 	reindexerBinary  string
 	loadgenBinary    string
+	fanoutBinary     string
 	db               *pgxpool.Pool
 	kafka            *kgo.Client
 	admin            *kadm.Client
@@ -55,7 +56,7 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		// Real processes, not "go run", so that signals and exit codes get through.
-		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler", "../cmd/reindexer", "../cmd/loadgen").CombinedOutput(); err != nil {
+		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler", "../cmd/reindexer", "../cmd/loadgen", "../cmd/fanout").CombinedOutput(); err != nil {
 			log.Printf("build: %v\n%s", err, out)
 			return 1
 		}
@@ -63,6 +64,7 @@ func TestMain(m *testing.M) {
 		reconcilerBinary = filepath.Join(dir, "reconciler")
 		reindexerBinary = filepath.Join(dir, "reindexer")
 		loadgenBinary = filepath.Join(dir, "loadgen")
+		fanoutBinary = filepath.Join(dir, "fanout")
 		if db, err = pgxpool.New(context.Background(), databaseURL); err != nil {
 			log.Print(err)
 			return 1
@@ -74,6 +76,14 @@ func TestMain(m *testing.M) {
 		}
 		defer kafka.Close()
 		admin = kadm.NewClient(kafka)
+		// Most rows of the tests are in this category and of this brand. It stays,
+		// because an interrupted test may have left some behind.
+		if _, err := db.Exec(context.Background(), `
+			WITH c AS (INSERT INTO categories (code, name, description) VALUES ('it', 'Tests <c>', 'Cätegory') ON CONFLICT DO NOTHING)
+			INSERT INTO brands (code, name, description) VALUES ('it', 'Tests <b>', 'Bränd') ON CONFLICT DO NOTHING`); err != nil {
+			log.Print(err)
+			return 1
+		}
 		return m.Run()
 	}())
 }
@@ -83,6 +93,18 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func compose(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("docker", append([]string{"compose", "-f", "../deploy/docker-compose.yml"}, args...)...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("docker compose %v: %v\n%s", args, err, stderr.String())
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // eventually polls until check returns nil, and fails the test with its last
@@ -191,6 +213,8 @@ func event(topic string, id, lsn int64, row map[string]any) *kgo.Record {
 	return &kgo.Record{Topic: topic, Key: fmt.Appendf(nil, `{"id":%d}`, id), Value: value}
 }
 
+// productRow is a row whose category and brand do not exist, as in the event of
+// a product whose category was deleted since.
 func productRow(id int64, name string) map[string]any {
 	return map[string]any{
 		"id": id, "sku": fmt.Sprintf("IT-%d", id), "name": name, "description": "d", "category": "c",
@@ -257,6 +281,41 @@ func start(t *testing.T, tg target, flags ...string) *process {
 	return launch(t, indexerBinary, slices.Concat(tg.flags(), []string{"-metrics", ""}, flags)...)
 }
 
+// startFanout runs a fanout. There is one consumer group of them, so a test that
+// calls this must not be parallel.
+func startFanout(t *testing.T, flags ...string) *process {
+	t.Helper()
+	p := launch(t, fanoutBinary, flags...)
+	eventually(t, "fanout starts", func() error {
+		if !strings.Contains(p.output.String(), "as group "+fanoutGroup) {
+			return fmt.Errorf("not yet")
+		}
+		return nil
+	})
+	return p
+}
+
+// fanoutLag returns how many changes of categories and brands fanout has not
+// passed on.
+func fanoutLag(t *testing.T) int64 {
+	t.Helper()
+	total := int64(0)
+	for _, topic := range []string{categoryTopic, brandTopic} {
+		_, left, err := lag(target{topic: topic, group: fanoutGroup})
+		must(t, err)
+		total += left
+	}
+	return total
+}
+
+// waitPassedOn waits until fanout has passed on every change that is in its topics.
+func waitPassedOn(t *testing.T) {
+	t.Helper()
+	for _, topic := range []string{categoryTopic, brandTopic} {
+		waitDrained(t, target{topic: topic, group: fanoutGroup})
+	}
+}
+
 // ended reports whether the process has stopped, wanted or not.
 func (p *process) ended() bool {
 	select {
@@ -294,6 +353,14 @@ func launch(t *testing.T, binary string, args ...string) *process {
 	return p
 }
 
+// mustRun fails the test if a process that should still run has ended.
+func mustRun(t *testing.T, p *process) {
+	t.Helper()
+	if p.ended() {
+		t.Fatalf("the %s ended: %v", p.name, p.err)
+	}
+}
+
 // kill ends the process with SIGKILL, so it gets no chance to clean up.
 func (p *process) kill() {
 	_ = p.cmd.Process.Kill() // fails only if it has already ended
@@ -316,11 +383,11 @@ func (p *process) wait() (string, error) {
 func (p *process) stop() map[string]int {
 	p.t.Helper()
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		p.t.Fatalf("indexer %d ended early: %v", p.cmd.Process.Pid, err)
+		p.t.Fatalf("%s %d ended early: %v", p.name, p.cmd.Process.Pid, err)
 	}
 	out, err := p.wait()
 	if err != nil {
-		p.t.Fatalf("indexer %d after SIGTERM: %v", p.cmd.Process.Pid, err)
+		p.t.Fatalf("%s %d after SIGTERM: %v", p.name, p.cmd.Process.Pid, err)
 	}
 	_, summary, found := strings.Cut(out, "stopped after")
 	if !found {
@@ -539,14 +606,16 @@ func documents(t *testing.T, name string) map[int64]document {
 }
 
 // compareWithPostgres checks that the alias shows exactly the rows in Postgres,
-// field by field. It does not use the indexer's own code.
+// field by field, with the current details of its category and brand. It does not
+// use the indexer's own code.
 func compareWithPostgres(t *testing.T, alias string) error {
 	t.Helper()
 	docs := documents(t, alias)
 	rows, err := db.Query(t.Context(), `
-		SELECT id, sku, name, description, category, brand, price::text, currency,
-		       stock, attributes::text, active, created_at, updated_at
-		FROM products`)
+		SELECT id, sku, p.name, p.description, category, brand, price::text, currency,
+		       stock, attributes::text, active, created_at, p.updated_at,
+		       c.name, c.description, b.name, b.description
+		FROM products p JOIN categories c ON c.code = p.category JOIN brands b ON b.code = p.brand`)
 	must(t, err)
 	var problems []string
 	matched := 0
@@ -556,9 +625,10 @@ func compareWithPostgres(t *testing.T, alias string) error {
 		stock                                                             int
 		active                                                            bool
 		created, updated                                                  time.Time
+		categoryName, categoryDescription, brandName, brandDescription    string
 	)
 	_, err = pgx.ForEachRow(rows, []any{&id, &sku, &name, &description, &category, &brand, &price, &currency,
-		&stock, &attrsJS, &active, &created, &updated}, func() error {
+		&stock, &attrsJS, &active, &created, &updated, &categoryName, &categoryDescription, &brandName, &brandDescription}, func() error {
 		doc, found := docs[id]
 		if !found {
 			problems = append(problems, fmt.Sprintf("row %d is not in the index", id))
@@ -576,6 +646,8 @@ func compareWithPostgres(t *testing.T, alias string) error {
 			"category": category, "brand": brand, "price": price, "currency": currency,
 			"stock": json.Number(strconv.Itoa(stock)), "attributes": attributes, "active": active,
 			"created_at": created.UnixMicro(), "updated_at": updated.UnixMicro(),
+			"category_details": map[string]any{"name": categoryName, "description": categoryDescription},
+			"brand_details":    map[string]any{"name": brandName, "description": brandDescription},
 		}
 		got := map[string]any{}
 		for field, value := range doc.Source {
@@ -603,6 +675,70 @@ func compareWithPostgres(t *testing.T, alias string) error {
 	return nil
 }
 
+// category is a category that only one test uses, with its products.
+type category struct {
+	t        *testing.T
+	code     string
+	products []int64
+}
+
+// newCategory adds a category with this name and n products.
+func newCategory(t *testing.T, name string, n int) *category {
+	t.Helper()
+	c := &category{t: t, code: uniqueName("cat")}
+	t.Cleanup(func() {
+		for _, sql := range []string{`DELETE FROM products WHERE category = $1 OR sku LIKE $1 || '-%'`, `DELETE FROM categories WHERE code = $1`} {
+			if _, err := db.Exec(context.Background(), sql, c.code); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	_, err := db.Exec(t.Context(), `INSERT INTO categories (code, name) VALUES ($1, $2)`, c.code, name)
+	must(t, err)
+	rows, err := db.Query(t.Context(), `
+		INSERT INTO products (id, sku, name, description, category, brand, price)
+		SELECT $2 + n, $1 || '-' || n, 'n', 'd', $1, 'it', 1 FROM generate_series(1, $3::bigint) n
+		RETURNING id`, c.code, int64(1)<<55+time.Now().UnixNano(), n)
+	must(t, err)
+	c.products, err = pgx.CollectRows(rows, pgx.RowTo[int64])
+	must(t, err)
+	return c
+}
+
+func (c *category) rename(name string) {
+	c.t.Helper()
+	_, err := db.Exec(c.t.Context(), `UPDATE categories SET name = $2 WHERE code = $1`, c.code, name)
+	must(c.t, err)
+}
+
+// named counts the category's products that a search finds under this name of it.
+func (c *category) named(tg target, name string) int {
+	c.t.Helper()
+	request(c.t, http.MethodPost, "/"+tg.index+"/_refresh", "")
+	query, err := json.Marshal(map[string]any{"query": map[string]any{"bool": map[string]any{"filter": []any{
+		map[string]any{"term": map[string]any{"category": c.code}},
+		map[string]any{"term": map[string]any{"category_details.name.keyword": name}},
+	}}}})
+	must(c.t, err)
+	status, body := request(c.t, http.MethodPost, "/"+tg.index+"/_count", string(query))
+	var answer struct{ Count int }
+	must(c.t, json.Unmarshal(body, &answer))
+	if status != http.StatusOK {
+		c.t.Fatalf("%d %s", status, body)
+	}
+	return answer.Count
+}
+
+func (c *category) waitNamed(tg target, name string, n int) {
+	c.t.Helper()
+	eventually(c.t, fmt.Sprintf("%d documents with category name %q", n, name), func() error {
+		if found := c.named(tg, name); found != n {
+			return fmt.Errorf("%d", found)
+		}
+		return nil
+	})
+}
+
 // waitConverged waits until every event is consumed and the alias matches
 // Postgres. Changes may still be on their way to Kafka when it is called.
 func waitConverged(t *testing.T, tg target) {
@@ -611,44 +747,102 @@ func waitConverged(t *testing.T, tg target) {
 	eventually(t, "converge", func() error { return compareWithPostgres(t, tg.alias) })
 }
 
-// load changes rows of its own until stop is called. The rows are removed when
-// the test ends.
+// load changes rows of its own until stop is called. Its products are in
+// categories and of brands of its own too, and move between them. All of it is
+// removed when the test ends.
 type load struct {
 	cancel  context.CancelFunc
-	outages bool // go on after an error, because Postgres itself may go away
+	outages bool     // go on after an error, because Postgres itself may go away
+	fanout  *process // passes the renames on, if the load has one of its own
+	codes   []string // of the categories, and also of the brands
 	wg      sync.WaitGroup
 	mu      sync.Mutex
 	changes int
+	renames int
 	deleted []int64 // ids that no longer exist
 	err     error
 }
 
-func startLoad(t *testing.T) *load { return newLoad(t, false) }
+func startLoad(t *testing.T) *load { return newLoad(t, false, false) }
 
-// startToughLoad returns a load that goes on after Postgres was away.
-func startToughLoad(t *testing.T) *load { return newLoad(t, true) }
+// startRenamingLoad returns a load that also changes the details of its categories
+// and brands. It needs a fanout.
+func startRenamingLoad(t *testing.T) *load { return newLoad(t, true, false) }
 
-func newLoad(t *testing.T, outages bool) *load {
+// startToughLoad returns a renaming load that goes on after Postgres was away.
+func startToughLoad(t *testing.T) *load { return newLoad(t, true, true) }
+
+func newLoad(t *testing.T, renames, outages bool) *load {
 	ctx, cancel := context.WithCancel(t.Context())
-	l := &load{cancel: cancel, outages: outages}
 	prefix := uniqueName("IT")
+	l := &load{cancel: cancel, outages: outages}
+	for i := range 4 {
+		l.codes = append(l.codes, fmt.Sprintf("%s-%d", prefix, i))
+	}
 	t.Cleanup(func() {
 		l.stop()
-		if _, err := db.Exec(context.Background(), `DELETE FROM products WHERE sku LIKE $1 || '%'`, prefix); err != nil {
-			t.Error(err)
+		for _, sql := range []string{
+			`DELETE FROM products WHERE sku LIKE $1 || '%'`,
+			`DELETE FROM categories WHERE code LIKE $1 || '%'`,
+			`DELETE FROM brands WHERE code LIKE $1 || '%'`,
+		} {
+			if _, err := db.Exec(context.Background(), sql, prefix); err != nil {
+				t.Error(err)
+			}
 		}
 	})
-	for worker := range 3 {
+	for _, table := range []string{"categories", "brands"} {
+		_, err := db.Exec(ctx, `INSERT INTO `+table+` (code, name) SELECT c, 'New ' || c FROM unnest($1::text[]) c`, l.codes)
+		must(t, err)
+	}
+	run := func(work func() error) {
 		l.wg.Go(func() {
-			err := l.run(ctx, fmt.Sprintf("%s-%d", prefix, worker), rand.New(rand.NewPCG(1, uint64(worker))))
-			if err != nil {
+			if err := work(); err != nil {
 				l.mu.Lock()
 				l.err = err
 				l.mu.Unlock()
 			}
 		})
 	}
+	for worker := range 3 {
+		run(func() error {
+			return l.run(ctx, fmt.Sprintf("%s-%d", prefix, worker), rand.New(rand.NewPCG(1, uint64(worker))))
+		})
+	}
+	if renames {
+		run(func() error { return l.rename(ctx, rand.New(rand.NewPCG(2, 0))) })
+	}
 	return l
+}
+
+// rename changes the details of one category or brand after another.
+func (l *load) rename(ctx context.Context, r *rand.Rand) error {
+	// Each makes an event for every fourth product. The fault tests last long, and a
+	// huge change topic slows down every later test that reads all of it.
+	pause := 200 * time.Millisecond
+	if l.outages {
+		pause = time.Second
+	}
+	for n := 0; ctx.Err() == nil; n++ {
+		table := []string{"categories", "brands"}[r.IntN(2)]
+		change := []string{
+			`name = $2`,
+			`description = $2`,
+			`name = $2, description = 'Näme and "description" ' || $2`,
+		}[r.IntN(3)]
+		_, err := db.Exec(context.WithoutCancel(ctx), `UPDATE `+table+` SET `+change+` WHERE code = $1`,
+			l.codes[r.IntN(len(l.codes))], fmt.Sprintf("Renamed <%d>", n))
+		if err != nil && !l.outages {
+			return err
+		}
+		if err == nil {
+			l.mu.Lock()
+			l.renames++
+			l.mu.Unlock()
+		}
+		time.Sleep(pause)
+	}
+	return nil
 }
 
 func (l *load) stop() {
@@ -674,15 +868,16 @@ var (
 
 func (l *load) run(ctx context.Context, prefix string, r *rand.Rand) error {
 	const insert = `INSERT INTO products (id, sku, name, description, category, brand, price, stock, attributes)
-		VALUES ($1, $2, $3, $4, 'it', 'it', $5::text::numeric, $6, $7::text::jsonb)`
+		VALUES ($1, $2, $3, $4, $8, $9, $5::text::numeric, $6, $7::text::jsonb)`
 	// Above 2^53, where a float64 no longer holds every integer.
 	next := int64(1)<<53 + r.Int64N(1<<20)*2 + time.Now().UnixNano()&^1 + 1
 	var live []int64
+	code := func() string { return l.codes[r.IntN(len(l.codes))] }
 
 	for n := 0; ctx.Err() == nil; n++ {
 		values := func(id int64) []any {
 			return []any{id, fmt.Sprintf("%s-%d", prefix, id), fmt.Sprintf("Näme <%d>", n), strings.Repeat("text ", r.IntN(1000)),
-				prices[r.IntN(len(prices))], r.IntN(1000), attributes[r.IntN(len(attributes))]}
+				prices[r.IntN(len(prices))], r.IntN(1000), attributes[r.IntN(len(attributes))], code(), code()}
 		}
 		// A started change always finishes, so live and deleted stay correct.
 		err := pgx.BeginFunc(context.WithoutCancel(ctx), db, func(tx pgx.Tx) error {
@@ -692,17 +887,19 @@ func (l *load) run(ctx context.Context, prefix string, r *rand.Rand) error {
 			}
 			op := r.IntN(10)
 			switch {
-			case op < 4 || len(live) < 5:
+			case op < 4 && len(live) < 1000 || len(live) < 5: // or a long test would give fanout more and more to do
 				next += 2
 				live = append(live, next)
 				return exec(insert, values(next)...)
-			case op < 7: // two changes to one row in one transaction
+			case op < 6: // two changes to one row in one transaction
 				id := live[r.IntN(len(live))]
 				if err := exec(`UPDATE products SET stock = 0 WHERE id = $1`, id); err != nil {
 					return err
 				}
 				return exec(`UPDATE products SET price = $2::text::numeric, stock = $3, updated_at = clock_timestamp() WHERE id = $1`,
 					id, prices[r.IntN(len(prices))], r.IntN(1000))
+			case op < 7: // move to another category, or another brand, or both
+				return exec(`UPDATE products SET category = $2, brand = $3 WHERE id = $1`, live[r.IntN(len(live))], code(), code())
 			case op < 9: // delete, then insert the same id again
 				id := live[r.IntN(len(live))]
 				if err := exec(`DELETE FROM products WHERE id = $1`, id); err != nil {

@@ -1,4 +1,5 @@
-// Command indexer copies product changes from Kafka to Elasticsearch.
+// Command indexer copies product changes from Kafka to Elasticsearch. It adds the
+// details of each product's category and brand, which it reads from Postgres.
 //
 // It delivers at least once. Every document carries the version of the change
 // that wrote it, so repeated or late events never undo newer ones. To scale,
@@ -20,19 +21,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
 )
 
-const (
-	// A crashed indexer's partitions move to another one after this long.
-	sessionTimeout = 10 * time.Second
-
-	// kafkaSetupTimeout bounds the checks before consuming starts.
-	kafkaSetupTimeout = 30 * time.Second
-
-	// A dead letter is a whole event plus headers, so it can be a little larger
-	// than the largest event. The dead-letter topic accepts the same size.
-	maxDeadLetterBytes = 2 << 20
-)
+// kafkaSetupTimeout bounds the checks before consuming starts.
+const kafkaSetupTimeout = 30 * time.Second
 
 func main() {
 	log.SetFlags(log.Ltime)
@@ -68,48 +61,30 @@ func run(ctx context.Context, cfg config) error {
 		go metrics.serve(listener)
 		go sampler.run(ctx)
 	}
-	if err := setup(ctx, cfg, es); err != nil {
+	db, err := pipeline.ConnectPostgres(ctx, cfg.dsn)
+	if err == nil {
+		defer db.Close()
+		err = setup(ctx, cfg, es)
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
 	}
 
-	kafka, err := newKafka(cfg)
+	events, err := pipeline.NewConsumer(cfg.brokers, cfg.group, cfg.dlq, []string{cfg.topic})
 	if err != nil {
 		return err
 	}
-	defer kafka.CloseAllowingRebalance()
+	defer events.Close()
 
 	log.Printf("indexing %s into %s as group %s", cfg.topic, cfg.index, cfg.group)
-	ix := indexer{cfg: cfg, kafka: kafka, es: es, metrics: metrics, sampler: sampler}
 	start := time.Now()
-	err = ix.run(ctx)
+	ix := indexer{cfg: cfg, events: events, db: db, es: es, metrics: metrics, sampler: sampler, lastProgress: start}
+	err = events.Run(ctx, cfg.batchRecords, ix.process)
 	log.Printf("stopped after %s: %s", time.Since(start).Round(time.Millisecond), ix.stats)
 	return err
-}
-
-// newKafka returns the client that reads the changes, commits their offsets and
-// writes the dead letters.
-func newKafka(cfg config) (*kgo.Client, error) {
-	client, err := kgo.NewClient(
-		kgo.SeedBrokers(cfg.brokers...),
-		kgo.ConsumeTopics(cfg.topic),
-		kgo.ConsumerGroup(cfg.group),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
-		kgo.DisableAutoCommit(),
-		kgo.BlockRebalanceOnPoll(),
-		kgo.SessionTimeout(sessionTimeout),
-		// setup has just used the same connection settings, so a broker that hangs
-		// up at once is going down or coming up, and does not refuse the client.
-		kgo.AlwaysRetryEOF(),
-		kgo.RequiredAcks(kgo.AllISRAcks()),
-		kgo.ProducerBatchMaxBytes(maxDeadLetterBytes),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("kafka client: %w", err)
-	}
-	return client, nil
 }
 
 func setup(ctx context.Context, cfg config, es *esbulk.Client) error {
@@ -122,7 +97,7 @@ func setup(ctx context.Context, cfg config, es *esbulk.Client) error {
 
 	kafkaCtx, cancel := context.WithTimeout(ctx, kafkaSetupTimeout)
 	defer cancel()
-	if err := checkTopics(kafkaCtx, admin, cfg.topic, cfg.dlq); err != nil {
+	if err := pipeline.CheckTopics(kafkaCtx, admin, cfg.topic, cfg.dlq); err != nil {
 		return err
 	}
 	committed, err := hasCommitted(kafkaCtx, admin, cfg.group, cfg.topic)

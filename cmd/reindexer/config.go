@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/reconcile"
@@ -37,8 +38,9 @@ type config struct {
 	pageSize   int
 
 	// switch
-	slot  string
-	force bool
+	slot          string
+	settleTimeout time.Duration
+	force         bool
 }
 
 // parseConfig reads the subcommand and its flags. Environment variables, read
@@ -67,6 +69,7 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 		fs.IntVar(&c.pageSize, "page-size", reconcile.PageSize, "rows read at once")
 	case "switch":
 		fs.StringVar(&c.slot, "slot", pipeline.Slot, "Debezium's replication slot")
+		fs.DurationVar(&c.settleTimeout, "settle-timeout", reconcile.SettleTimeout, "give up when the pipeline makes no progress for this long; a category or brand with many products needs longer")
 		fs.BoolVar(&c.force, "force", false, "skip the checks: the index may be incomplete or no longer updated")
 	case "-h", "-help", "--help":
 		fmt.Fprint(out, usage)
@@ -110,6 +113,8 @@ func (c config) validate() error {
 		return errors.New("page-size must be positive")
 	case c.command == "switch" && c.slot == "":
 		return errors.New("slot must not be empty")
+	case c.command == "switch" && c.settleTimeout <= reconcile.Grace:
+		return fmt.Errorf("settle-timeout must be longer than %s", reconcile.Grace)
 	}
 	return pipeline.CheckElasticsearchURL(c.elasticsearch)
 }

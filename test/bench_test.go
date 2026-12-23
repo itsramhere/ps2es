@@ -29,6 +29,7 @@ import (
 
 	"elastic-proj/internal/bench"
 	"elastic-proj/internal/cdc"
+	"elastic-proj/internal/products"
 	"elastic-proj/internal/transform"
 )
 
@@ -179,6 +180,7 @@ func fillTopics(t *testing.T, partitions []int32, events, vocabulary int) filled
 		fetches := consumer.PollRecords(t.Context(), left)
 		must(t, fetches.Err())
 		var copies []*kgo.Record
+		var changes []cdc.Change
 		for _, r := range fetches.Records() {
 			c, ok, err := cdc.Parse(r.Key, r.Value)
 			if err != nil || !ok {
@@ -191,9 +193,10 @@ func fillTopics(t *testing.T, partitions []int32, events, vocabulary int) filled
 				copies = append(copies, &kgo.Record{Topic: topic, Key: r.Key, Value: r.Value})
 			}
 			bytes += len(r.Value)
-			documents += documentSize(t, c)
+			changes = append(changes, c)
 			left--
 		}
+		documents += documentsSize(t, changes)
 		must(t, producer.ProduceSync(t.Context(), copies...).FirstErr())
 	}
 	f.bytes = float64(documents) / float64(events)
@@ -201,14 +204,28 @@ func fillTopics(t *testing.T, partitions []int32, events, vocabulary int) filled
 	return f
 }
 
-func documentSize(t *testing.T, c cdc.Change) int {
+// documentsSize returns the total length of the documents that the changes give.
+func documentsSize(t *testing.T, changes []cdc.Change) int {
 	t.Helper()
-	if c.Row == nil {
-		return len(transform.Deleted(c.ID))
+	var rows []cdc.Row
+	for _, c := range changes {
+		if c.Row != nil {
+			rows = append(rows, *c.Row)
+		}
 	}
-	document, err := transform.Document(*c.Row)
+	details, err := products.Lookup(t.Context(), db, rows)
 	must(t, err)
-	return len(document)
+	size := 0
+	for _, c := range changes {
+		if c.Row == nil {
+			size += len(transform.Deleted(c.ID))
+			continue
+		}
+		document, err := details.Document(*c.Row)
+		must(t, err)
+		size += len(document)
+	}
+	return size
 }
 
 func measureDrain(t *testing.T, p point, source filled) drain {

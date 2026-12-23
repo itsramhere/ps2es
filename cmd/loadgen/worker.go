@@ -44,10 +44,13 @@ type worker struct {
 	stats           stats
 }
 
-// next picks an operation and, unless it is an insert, the index of the row to
-// act on. With no rows to act on, everything becomes an insert.
+// next picks an operation and, if it acts on a product, the index of its id. With
+// no products to act on, it becomes an insert.
 func (w *worker) next() (operation, int) {
 	op := w.mix.pick(w.rand)
+	if op == opDetails {
+		return op, -1
+	}
 	if op == opInsert || len(w.ids) == 0 {
 		return opInsert, -1
 	}
@@ -114,6 +117,8 @@ func (w *worker) apply(ctx context.Context, op operation, i int) error {
 			return err
 		}
 		return nil
+	case opDetails:
+		return w.changeDetails(ctx)
 	default:
 		return fmt.Errorf("unknown operation %d", op)
 	}
@@ -156,6 +161,41 @@ func (w *worker) delete(ctx context.Context, id int64) error {
 	return affectedOne(w.db.Exec(ctx, `DELETE FROM products WHERE id = $1`, id))
 }
 
+func (w *worker) changeDetails(ctx context.Context) error {
+	k := kinds[w.rand.IntN(len(kinds))]
+	code := choose(w.rand, k.codes)
+	column, value := "name", choose(w.rand, adjectives)+" "+title(code)
+	if w.rand.IntN(2) == 0 {
+		column, value = "description", randomText(w.rand, 100, w.words)
+	}
+	err := affectedOne(w.db.Exec(ctx, `UPDATE `+k.table+` SET `+column+` = $2, updated_at = now() WHERE code = $1`, code, value))
+	if errors.Is(err, errMissing) {
+		return fmt.Errorf("%s: no row for %q", k.table, code)
+	}
+	return err
+}
+
+// createDetails adds the categories and brands that products will refer to. It
+// leaves those alone that exist.
+func createDetails(ctx context.Context, db *pgxpool.Pool) error {
+	for _, k := range kinds {
+		names := make([]string, len(k.codes))
+		descriptions := make([]string, len(k.codes))
+		for i, code := range k.codes {
+			names[i], descriptions[i] = title(code), "Everything from "+title(code)
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO `+k.table+` (code, name, description)
+			SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+			ON CONFLICT DO NOTHING`, k.codes, names, descriptions); err != nil {
+			return fmt.Errorf("create %s: %w", k.table, err)
+		}
+	}
+	return nil
+}
+
+func title(code string) string { return strings.ToUpper(code[:1]) + code[1:] }
+
 func affectedOne(tag interface{ RowsAffected() int64 }, err error) error {
 	if err != nil {
 		return err
@@ -173,6 +213,15 @@ var (
 	nouns      = []string{"Speaker", "Lamp", "Kettle", "Backpack", "Monitor", "Notebook"}
 	colours    = []string{"black", "white", "red", "blue", "green"}
 )
+
+// kinds are the tables that products refer to, with the codes in use.
+var kinds = []struct {
+	table string
+	codes []string
+}{
+	{"categories", categories},
+	{"brands", brands},
+}
 
 func choose(r *rand.Rand, from []string) string { return from[r.IntN(len(from))] }
 

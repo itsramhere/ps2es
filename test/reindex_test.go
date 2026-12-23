@@ -77,9 +77,11 @@ func startingOffsets(t *testing.T, tg target) map[int32]int64 {
 	return offsets
 }
 
-func topicEnd(t *testing.T) kadm.ListedOffsets {
+func topicEnd(t *testing.T) kadm.ListedOffsets { return endsOf(t, topic) }
+
+func endsOf(t *testing.T, topics ...string) kadm.ListedOffsets {
 	t.Helper()
-	ends, err := admin.ListEndOffsets(t.Context(), topic)
+	ends, err := admin.ListEndOffsets(t.Context(), topics...)
 	must(t, err)
 	must(t, ends.Error())
 	return ends
@@ -88,14 +90,24 @@ func topicEnd(t *testing.T) kadm.ListedOffsets {
 // waitEvents waits until the topic holds a change of each id after from.
 func waitEvents(t *testing.T, from kadm.ListedOffsets, ids ...int64) {
 	t.Helper()
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = fmt.Sprintf(`{"id":%d}`, id)
+	}
+	waitKeys(t, from, keys...)
+}
+
+// waitKeys waits until the topics hold an event with each key after from.
+func waitKeys(t *testing.T, from kadm.ListedOffsets, keys ...string) {
+	t.Helper()
 	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(from.KOffsets()))
 	must(t, err)
 	defer consumer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), patience)
 	defer cancel()
 	missing := map[string]bool{}
-	for _, id := range ids {
-		missing[fmt.Sprintf(`{"id":%d}`, id)] = true
+	for _, key := range keys {
+		missing[key] = true
 	}
 	for len(missing) > 0 {
 		fetches := consumer.PollFetches(ctx)
@@ -261,6 +273,7 @@ func TestReindexUnderLoad(t *testing.T) {
 	next := newTarget(t, topic)
 	next.alias = old.alias
 
+	startFanout(t) // the switch waits for what it has to do
 	changes := startLoad(t)
 	c := newCatalogue(t, old)
 	var always []int64
@@ -437,6 +450,7 @@ func TestChangesDuringBuild(t *testing.T) {
 func TestSwitchChecksTheIndex(t *testing.T) {
 	old, next := newTarget(t, topic), newTarget(t, topic)
 	next.alias = old.alias
+	startFanout(t) // the switch waits for what it has to do
 	c := newCatalogue(t, next)
 	id := c.addDelivered(1)[0] // or its event would undo the damage below
 	for _, tg := range []target{old, next} {

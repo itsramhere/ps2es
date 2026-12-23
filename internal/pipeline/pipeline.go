@@ -1,5 +1,6 @@
 // Package pipeline holds what the pipeline's programs must agree on: default
-// names and addresses, and how far the indexer has read.
+// names and addresses, how a consumer group reads and how far it has read, and
+// what to do while Postgres is away.
 package pipeline
 
 import (
@@ -18,9 +19,14 @@ const (
 	Brokers          = "localhost:9092"
 	ElasticsearchURL = "http://127.0.0.1:9200"
 	Topic            = "cdc.public.products"
+	DeadLetterTopic  = Topic + ".dlq"
 	Index            = "products_v1"
 	Alias            = "products_read"
 	Slot             = "debezium_products"
+
+	// FanoutGroup is the consumer group of the fanout program. There is one for
+	// each database, whatever the number of indices.
+	FanoutGroup = "fanout"
 )
 
 // Group is the default consumer group of an index. Each index has its own, so
@@ -46,6 +52,21 @@ func CheckElasticsearchURL(raw string) error {
 	}
 	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
 		return errors.New("elasticsearch must be an http or https URL")
+	}
+	return nil
+}
+
+// CheckTopics fails if a topic is missing. The broker does not create topics,
+// and a consumer of a missing topic would wait silently.
+func CheckTopics(ctx context.Context, admin *kadm.Client, topics ...string) error {
+	found, err := admin.ListTopics(ctx, topics...)
+	if err != nil {
+		return fmt.Errorf("list topics: %w", err)
+	}
+	for _, topic := range topics {
+		if err := found[topic].Err; err != nil || !found.Has(topic) {
+			return fmt.Errorf("topic %s is not available (has 'make up' run?): %v", topic, err)
+		}
 	}
 	return nil
 }

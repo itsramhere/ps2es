@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"elastic-proj/internal/esbulk"
@@ -53,6 +54,49 @@ func Create(ctx context.Context, es *esbulk.Client, index string, body []byte) (
 	default:
 		return false, fmt.Errorf("create index %s: status %d: %s", index, status, esbulk.Snippet(response))
 	}
+}
+
+// MissingFields returns the fields that body, the body of a new index, maps and
+// the existing index does not. It compares names only.
+func MissingFields(ctx context.Context, es *esbulk.Client, index string, body []byte) ([]string, error) {
+	var want definition
+	if err := json.Unmarshal(body, &want); err != nil {
+		return nil, fmt.Errorf("decode index body: %w", err)
+	}
+	var found map[string]definition
+	exists, err := get(ctx, es, "/"+index+"/_mapping", &found)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("index %s does not exist", index)
+	}
+	var missing []string
+	for _, has := range found {
+		missing = append(missing, absent("", want.Mappings, has.Mappings)...)
+	}
+	slices.Sort(missing)
+	return missing, nil
+}
+
+type definition struct {
+	Mappings mapping `json:"mappings"`
+}
+
+type mapping struct {
+	Properties map[string]mapping `json:"properties"`
+}
+
+func absent(prefix string, want, has mapping) []string {
+	var names []string
+	for name, field := range want.Properties {
+		if existing, found := has.Properties[name]; found {
+			names = append(names, absent(prefix+name+".", field, existing)...)
+		} else {
+			names = append(names, prefix+name)
+		}
+	}
+	return names
 }
 
 // IsEmpty reports whether the index holds no documents, tombstones included.

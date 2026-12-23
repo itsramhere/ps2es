@@ -8,7 +8,12 @@ import (
 	"strings"
 )
 
-const topic = "cdc.public.products"
+const (
+	topic         = "cdc.public.products"
+	categoryTopic = "cdc.public.categories"
+	brandTopic    = "cdc.public.brands"
+	fanoutGroup   = "fanout"
+)
 
 var (
 	databaseURL = env("DATABASE_URL", "postgres://postgres:postgres@127.0.0.1:5432/catalog?sslmode=disable")

@@ -1,5 +1,6 @@
 // Package transform defines the search document for a product: how it is built
-// from a row, and how Elasticsearch indexes it.
+// from its row and the details of its category and brand, and how Elasticsearch
+// indexes it.
 package transform
 
 import (
@@ -16,6 +17,12 @@ import (
 //go:embed index.json
 var Index []byte
 
+// Details describes a category or a brand.
+type Details struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
 type document struct {
 	ID          int64           `json:"id"`
 	SKU         string          `json:"sku"`
@@ -30,10 +37,14 @@ type document struct {
 	Active      bool            `json:"active"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
+
+	CategoryDetails *Details `json:"category_details,omitempty"`
+	BrandDetails    *Details `json:"brand_details,omitempty"`
 }
 
-// Document returns the search document for a row.
-func Document(r cdc.Row) ([]byte, error) {
+// Document returns the search document for a row. Without category or brand, the
+// document does not have the field.
+func Document(r cdc.Row, category, brand *Details) ([]byte, error) {
 	doc, err := json.Marshal(document{
 		ID:          r.ID,
 		SKU:         r.SKU,
@@ -48,6 +59,9 @@ func Document(r cdc.Row) ([]byte, error) {
 		Active:      r.Active,
 		CreatedAt:   r.CreatedAt.UTC(),
 		UpdatedAt:   r.UpdatedAt.UTC(),
+
+		CategoryDetails: category,
+		BrandDetails:    brand,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("product %d: %w", r.ID, err)

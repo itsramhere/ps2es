@@ -1,10 +1,12 @@
-// Package cdc parses Debezium change events for the products table.
+// Package cdc parses Debezium change events for the products table and for the
+// tables of categories and brands.
 package cdc
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -112,6 +114,37 @@ func parse(key, value []byte) (Change, error) {
 		}
 	}
 	return c, nil
+}
+
+// ParseReference decodes one Kafka record of the categories or brands. It returns
+// the code of the row and whether the row was updated, not created, deleted or
+// read by a snapshot. An error is permanent.
+func ParseReference(key, value []byte) (code string, updated bool, err error) {
+	var k struct {
+		Code *string `json:"code"`
+	}
+	if err := json.Unmarshal(key, &k); err != nil {
+		return "", false, fmt.Errorf("key: %w", err)
+	}
+	// Postgres refuses a zero byte, so no code has one.
+	if k.Code == nil || strings.ContainsRune(*k.Code, 0) {
+		return "", false, errors.New("key: no valid code")
+	}
+	if value == nil {
+		return *k.Code, false, nil // a tombstone
+	}
+	var e envelope
+	if err := json.Unmarshal(value, &e); err != nil {
+		return "", false, fmt.Errorf("value: %w", err)
+	}
+	switch e.Op {
+	case "u":
+		return *k.Code, true, nil
+	case "c", "d", "r":
+		return *k.Code, false, nil
+	default:
+		return "", false, fmt.Errorf("unknown op %q", e.Op)
+	}
 }
 
 // version decides how changes are ordered.

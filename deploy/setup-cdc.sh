@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Creates the topics and the heartbeat table, registers the connector and waits until it
-# is streaming. Safe to run any number of times.
+# Creates the topics and the newer tables, registers the connector and waits until it is
+# streaming. Safe to run any number of times.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 
 TOPIC=cdc.public.products
+CHANGE_TOPICS=("$TOPIC" cdc.public.categories cdc.public.brands)
 PARTITIONS=6
 DLQ_TOPIC=$TOPIC.dlq
 HEARTBEAT_TOPIC=__debezium-heartbeat.cdc
@@ -18,19 +19,22 @@ compose() { docker compose -f docker-compose.yml "$@"; }
 kafka_configs() { compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:19092 "$@"; }
 kafka_topics() { compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 "$@"; }
 
-# The topic is created here, not by auto-creation, so the partition count is
+# The topics are created here, not by auto-creation, so the partition count is
 # fixed before the first event. Changing it later would move keys between
 # partitions and break per-row ordering.
-kafka_topics --create --if-not-exists --topic "$TOPIC" --partitions "$PARTITIONS" --replication-factor 1
-actual=$(kafka_topics --describe --topic "$TOPIC" | grep -o 'PartitionCount: [0-9]*' | awk '{print $2}')
-if [[ "$actual" != "$PARTITIONS" ]]; then
-    echo "topic $TOPIC has $actual partitions, want $PARTITIONS; run 'make clean'" >&2
-    exit 1
-fi
+for topic in "${CHANGE_TOPICS[@]}"; do
+    kafka_topics --create --if-not-exists --topic "$topic" --partitions "$PARTITIONS" --replication-factor 1
+    actual=$(kafka_topics --describe --topic "$topic" | grep -o 'PartitionCount: [0-9]*' | awk '{print $2}')
+    if [[ "$actual" != "$PARTITIONS" ]]; then
+        echo "topic $topic has $actual partitions, want $PARTITIONS; run 'make clean'" >&2
+        exit 1
+    fi
 
-# Events are kept for ever: an indexer without offsets fills its index by
-# replaying the whole topic, so an expired event would be a missing change.
-kafka_configs --alter --topic "$TOPIC" --add-config retention.ms=-1
+    # Events are kept for ever: an indexer without offsets fills its index by
+    # replaying the whole topic, so an expired event would be a missing change.
+    # The same holds for a fanout that was away for long.
+    kafka_configs --alter --topic "$topic" --add-config retention.ms=-1
+done
 
 # A dead letter is a whole event plus headers, so it may be larger than the
 # largest event.
@@ -42,7 +46,9 @@ kafka_configs --alter --topic "$DLQ_TOPIC" --add-config retention.ms=-1,max.mess
 kafka_topics --create --if-not-exists --topic "$HEARTBEAT_TOPIC" --partitions 1 --replication-factor 1
 kafka_configs --alter --topic "$HEARTBEAT_TOPIC" --add-config retention.ms=3600000,segment.ms=3600000
 
-compose exec -T postgres psql -U postgres -d catalog -q -v ON_ERROR_STOP=1 <../migrations/002_heartbeat.sql
+for migration in ../migrations/002_heartbeat.sql ../migrations/003_categories_brands.sql; do
+    compose exec -T postgres psql -U postgres -d catalog -q -v ON_ERROR_STOP=1 <"$migration"
+done
 
 # PUT creates the connector or updates it in place.
 curl -fsS -X PUT -H 'Content-Type: application/json' \
@@ -73,4 +79,4 @@ until is_running && is_streaming; do
     fi
     sleep 2
 done
-echo "connector $CONNECTOR is RUNNING and streaming into $TOPIC ($PARTITIONS partitions)"
+echo "connector $CONNECTOR is RUNNING and streaming into ${CHANGE_TOPICS[*]} ($PARTITIONS partitions each)"

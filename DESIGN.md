@@ -15,25 +15,29 @@ use each part.
   version of its row, and a deleted product does not come back.
 - A change that can never be indexed is kept in a dead-letter topic, and an alert says so.
   The other changes go on.
+- When the name or description of a category or brand changes, the document of every
+  product that refers to it gets the new one, once `fanout` runs.
 
 **What it does not guarantee**
 
 - The index is behind the table, by about a second under normal load. A search
   right after a commit does not find the change yet.
-- Changes of one transaction do not appear together. Each row arrives by itself.
+- Changes of one transaction do not appear together. Each row arrives by itself. While a
+  changed category is passed on, some of its products show the old name and some the new.
 
 ## Parts
 
 | Part | Task |
 |---|---|
 | Debezium | Reads each committed change from the Postgres log and sends it to Kafka. The key is the row's primary key. |
-| `indexer` | Writes the changes to Elasticsearch in batches. Every document carries the log position of its change as its version. To scale, start more of them. |
+| `indexer` | Writes the changes to Elasticsearch in batches. Every document carries the log position of its change as its version. It takes the names and descriptions of category and brand from Postgres. To scale, start more of them. |
+| `fanout` | Touches every product of a category or brand that has changed, so that its document is written again. |
 | `reconciler` | Compares every row with its document. On request it makes Debezium send wrong and missing ones again, and hides documents without a row. |
 | `reindexer` | Copies the table into a second index, checks it, and moves the alias that searches use. |
-| `loadgen` | Inserts, updates, deletes and re-inserts products. |
+| `loadgen` | Inserts, updates, deletes and re-inserts products. On request it also changes categories and brands. |
 | Prometheus and Grafana | Show the delays, the backlog and the dead letters, and raise the alerts. Optional. |
 
-The four programs are in Go, with the standard library and small clients for Postgres,
+The five programs are in Go, with the standard library and small clients for Postgres,
 Kafka and Prometheus. Postgres, Debezium, Kafka and Elasticsearch run in Docker.
 
 ## Design decisions
@@ -81,6 +85,29 @@ change is still in the event. By default Debezium would send a placeholder, and 
 indexer would need another read to complete the document. The price is more log and update
 events that are about twice as large.
 
+**A changed category touches its products.** The document of a product also depends on two
+other rows, and its version can come from only one log position. The highest of the three
+would not do: if a product moves from a category that has just changed to an old one, the
+document with the new category would get the lower version and be refused. So the version
+stays that of the product's own change, and `fanout` makes such a change for every product
+that a new name concerns. The price is one update and one event for each of these
+products. Triggers would do the same inside the application's transaction, and would make
+renaming a large category slow. A join of the topics in memory would need a copy of the
+tables in every indexer.
+
+**The indexer looks the names up after it has received the events, and keeps none.** When
+the touch of a product arrives, the new name was committed before it. A lookup after that
+sees the new name or a later one, never an older one. A name kept from the batch before
+could be older, and nothing would correct it. The lookup is one query for each batch. The
+price is that indexing waits while Postgres is away.
+
+**`fanout` waits for locked rows, and stops for a full slot.** It touches 100 products in a
+transaction and leaves out those that another transaction has locked. Then it waits for
+each of these by itself, holding no other lock, so it cannot be part of a deadlock. Leaving
+one out for good would be wrong, because the transaction that has locked it may roll back.
+Its touches add to the log that Debezium has to read. It therefore pauses while the
+replication slot has used half of the log that it may keep.
+
 **A repair goes the normal way.** The reconciler does not write product data to
 Elasticsearch. It touches the row, and the change goes through Debezium, Kafka and the
 indexer with a proper version. A direct write would need a second way to choose versions,
@@ -101,12 +128,20 @@ argument.
   `DELETE`, or run the reconciler with `-repair` afterwards.
 - **A long outage of Debezium needs a new start.** After 2 GB of log, Postgres drops the
   replication slot, and changes are lost to the pipeline. An alert fires at half of that.
+- **A very large category blocks other changes.** Changes of categories and brands are
+  passed on one after another in each `fanout`, at 500 products a second in all. The
+  reconciler and the switch to another index wait for them.
+- **A small gap in time.** Postgres sends a commit to Debezium an instant before other
+  sessions can see it. If a touch crossed the whole pipeline within that instant, its
+  document would get the old name. This has not been seen, and the reconciler would find
+  it. With synchronous replicas the instant is longer.
 - **One Postgres cluster.** After moving to another one, build the index again.
 - **A new column needs code.** The table and the document are fixed in `internal/cdc` and
   `internal/transform`.
-- **The change topic only grows.** Its events are kept for ever, and only `make clean`
+- **The change topics only grow.** Their events are kept for ever, and only `make clean`
   gives the space back.
-- **Nothing supervises the indexers.** They run on the host. If one stops, start it again.
+- **Nothing supervises the indexers and `fanout`.** They run on the host. If one stops,
+  start it again.
 - **No security.** There are no real passwords and no encryption, and all ports are bound
   to 127.0.0.1. The stack is for local development.
 - **Only tested on Linux.** Docker Desktop on macOS or Windows, and WSL, should work with

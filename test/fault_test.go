@@ -9,9 +9,11 @@ package test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -29,18 +31,6 @@ import (
 var outageLength = flag.Duration("outage", 30*time.Second, "how long Elasticsearch, Debezium and Kafka are away")
 
 var prometheusURL = "http://127.0.0.1:" + env("PROMETHEUS_PORT", "9090")
-
-func compose(t *testing.T, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("docker", append([]string{"compose", "-f", "../deploy/docker-compose.yml"}, args...)...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("docker compose %v: %v\n%s", args, err, stderr.String())
-	}
-	return strings.TrimSpace(string(out))
-}
 
 // bring starts a service if necessary and waits until it is healthy.
 func bring(t *testing.T, service string) {
@@ -80,12 +70,14 @@ func slotActive(t *testing.T) error {
 	return nil
 }
 
-// underLoad prepares what every fault needs: changes that never stop, and an
-// indexer that keeps up with them and that Prometheus sees.
+// underLoad prepares what every fault needs: changes that never stop, a fanout that
+// passes the changes of names on, and an indexer that keeps up with them all and that
+// Prometheus sees.
 func underLoad(t *testing.T, flags ...string) (target, *load, *process) {
 	t.Helper()
 	tg := newTarget(t, topic)
 	changes := startToughLoad(t)
+	changes.fanout = startFanout(t)
 	// Much faster than a replay of the topic, which grows with every test.
 	if out, err := launch(t, reindexerBinary, append([]string{"build"}, tg.flags()...)...).wait(); err != nil {
 		t.Fatalf("build the index: %v\n%s", err, out)
@@ -111,14 +103,7 @@ func finish(t *testing.T, tg target, changes *load) {
 	waitConverged(t, tg)
 	t.Logf("in step %s after the last of %d changes", time.Since(started).Round(time.Millisecond), changes.count())
 	reconcile(t, tg).expect(t, inSync, map[string][]string{})
-}
-
-// mustRun fails if an indexer that should have ridden out a fault has not.
-func mustRun(t *testing.T, p *process) {
-	t.Helper()
-	if p.ended() {
-		t.Fatalf("the indexer ended: %v", p.err)
-	}
+	mustRun(t, changes.fanout)
 }
 
 func query(t *testing.T, promql string) (value float64, found bool) {
@@ -423,6 +408,53 @@ func TestPostgresRestart(t *testing.T) {
 			mustRun(t, p)
 		})
 	}
+}
+
+func TestPostgresRestartDuringFanout(t *testing.T) {
+	const size = 3000
+	for _, how := range ways {
+		t.Run(how, func(t *testing.T) {
+			tg, changes, p := underLoad(t)
+			c := newCategory(t, "old", size)
+			c.waitNamed(tg, "old", size)
+			c.rename("new")
+			eventually(t, "the fan-out", func() error {
+				if n := c.named(tg, "new"); n < size/10 {
+					return fmt.Errorf("%d documents", n)
+				}
+				return nil
+			})
+			takeDown(t, how, "postgres")
+			time.Sleep(5 * time.Second)
+			if n := c.named(tg, "new"); n == size {
+				t.Fatal("the fan-out was over before Postgres went away")
+			} else {
+				t.Logf("Postgres went away with %d of %d documents renamed", n, size)
+			}
+			bring(t, "postgres")
+			c.waitNamed(tg, "new", size)
+			finish(t, tg, changes)
+			mustRun(t, p)
+		})
+	}
+}
+
+func TestFanoutsKilledRepeatedly(t *testing.T) {
+	tg, changes, p := underLoad(t)
+	for range 5 {
+		// It gets partitions once Kafka has noticed that the last one is dead.
+		eventually(t, "fanout works", func() error {
+			if !strings.Contains(changes.fanout.output.String(), " products in ") {
+				return errors.New("nothing is passed on")
+			}
+			return nil
+		})
+		time.Sleep(rand.N(time.Second)) // never at the same point of its work
+		changes.fanout.kill()
+		changes.fanout = startFanout(t)
+	}
+	finish(t, tg, changes)
+	mustRun(t, p)
 }
 
 func TestMalformedEvent(t *testing.T) {

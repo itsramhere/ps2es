@@ -15,6 +15,22 @@ groups:
             0)
           )
 
+      # A partition without a committed offset counts from 0. That is also the case
+      # before the first fanout has run, when the group does not exist.
+      - record: fanout:waiting:changes
+        expr: >
+          sum by (topic) (
+            clamp_min(
+              kafka_topic_partition_current_offset{topic=~"cdc[.]public[.](categories|brands)"}
+              - on (topic, partition)
+              (
+                clamp_min(kafka_consumergroup_current_offset{consumergroup="fanout"}, 0)
+                or on (topic, partition)
+                0 * kafka_topic_partition_current_offset{topic=~"cdc[.]public[.](categories|brands)"}
+              ),
+            0)
+          )
+
       - alert: DebeziumNotReading
         expr: >
           (
@@ -97,6 +113,31 @@ groups:
             it back afterwards. While the reindexer still builds the index, wait for it. If the index
             is retired, delete the consumer group.
 
+      # What was in the topics 10 minutes ago and is still not committed. "for" is
+      # there because a scrape without the group looks like a group without commits.
+      - alert: DetailsNotPassedOn
+        expr: >
+          sum(
+            clamp_min(
+              kafka_topic_partition_current_offset{topic=~"cdc[.]public[.](categories|brands)"} offset 10m
+              - on (topic, partition)
+              (
+                clamp_min(kafka_consumergroup_current_offset{consumergroup="fanout"}, 0)
+                or on (topic, partition)
+                0 * kafka_topic_partition_current_offset{topic=~"cdc[.]public[.](categories|brands)"}
+              ),
+            0)
+          ) > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} changes of categories or brands have waited for over 10 minutes"
+          description: >-
+            Searches show old names of the products concerned. Start fanout with "make fanout"; nothing
+            is lost. If it is running, read its output: it names the category or brand it works on. A
+            very large one takes long at the default -rate, and a transaction that keeps a product
+            locked holds up everything behind it.
+
       - alert: NewDeadLetter
         expr: >
           sum(
@@ -105,10 +146,11 @@ groups:
           ) > 0
         labels: { severity: warning }
         annotations:
-          summary: "{{ $value }} events of the last 15 minutes could not be indexed"
+          summary: "{{ $value }} events of the last 15 minutes could not be processed"
           description: >-
-            Their documents stay as they were. The "error" header in cdc.public.products.dlq says
-            why. Correct the row in Postgres, and its next change is indexed as usual. The alert ends
+            Their documents stay as they were. The "topic" and "error" headers in
+            cdc.public.products.dlq say where each came from and why. Correct the row in Postgres, and
+            its next change is processed as usual. The alert ends
             15 minutes after the last such event.
 
       # The window is shorter than "for": one old change on an otherwise idle

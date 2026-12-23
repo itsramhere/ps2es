@@ -20,13 +20,15 @@ func TestParseConfig(t *testing.T) {
 	}
 
 	env := func(name string) string {
-		return map[string]string{"KAFKA_BROKERS": "a:1,b:2", "ELASTICSEARCH_URL": "http://env:9"}[name]
+		return map[string]string{
+			"DATABASE_URL": "postgres://env", "KAFKA_BROKERS": "a:1,b:2", "ELASTICSEARCH_URL": "http://env:9",
+		}[name]
 	}
 	if c, err = parseConfig([]string{"-elasticsearch", "http://flag:9"}, env, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(c.brokers, []string{"a:1", "b:2"}) || c.elasticsearch != "http://flag:9" {
-		t.Errorf("brokers %q elasticsearch %q, want the environment, then the flag, to win", c.brokers, c.elasticsearch)
+	if c.dsn != "postgres://env" || !reflect.DeepEqual(c.brokers, []string{"a:1", "b:2"}) || c.elasticsearch != "http://flag:9" {
+		t.Errorf("dsn %q brokers %q elasticsearch %q, want the environment, then the flag, to win", c.dsn, c.brokers, c.elasticsearch)
 	}
 
 	for _, args := range [][]string{

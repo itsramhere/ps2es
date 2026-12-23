@@ -12,7 +12,7 @@
   "slot.name": "debezium_products",
   "publication.name": "products_pub",
   "publication.autocreate.mode": "disabled",
-  "table.include.list": "public.products",
+  "table.include.list": "public.products,public.categories,public.brands",
   "topic.prefix": "cdc",
   "snapshot.mode": "initial",
   "poll.interval.ms": "50",

@@ -48,9 +48,9 @@ func compare(r products.Row, d document) (Class, []string, error) {
 	}
 	live := d.found && got["deleted"] != true
 	switch {
-	case r.Xmin == 0 && live:
+	case !r.Version.Exists() && live:
 		return Orphan, nil, nil
-	case r.Xmin == 0:
+	case !r.Version.Exists():
 		return InSync, nil, nil
 	case !d.found:
 		return Missing, nil, nil
@@ -92,16 +92,16 @@ func decode(data []byte) (map[string]any, error) {
 
 // observation is what one round of confirmation saw of one id, in this order.
 type observation struct {
-	before  uint32 // the row's xmin, 0 if absent
-	settled int64  // log position by which every earlier change is in the index
+	before  products.Version
+	settled int64 // log position by which every earlier change is in the index
 	doc     document
 	row     products.Row
 	now     int64 // log position after reading doc
 }
 
-// judge decides whether a difference is real. It is if the row did not change
-// while the pipeline settled and the document does not hold a later change.
-// Otherwise the difference may be a change on its way.
+// judge decides whether a difference is real. It is if neither the row nor its
+// category or brand changed while the pipeline settled, and the document does not
+// hold a later change. Otherwise the difference may be a change on its way.
 func judge(o observation) (Class, []string, error) {
 	if o.doc.version > o.now {
 		return VersionAhead, nil, nil
@@ -112,7 +112,7 @@ func judge(o observation) (Class, []string, error) {
 	}
 	// The version matters when the row is absent both times: it may have been
 	// inserted and deleted in between.
-	if o.before != o.row.Xmin || o.doc.version > o.settled {
+	if o.before != o.row.Version || o.doc.version > o.settled {
 		return Unsettled, nil, nil
 	}
 	return class, fields, nil

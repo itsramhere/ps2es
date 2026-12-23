@@ -3,7 +3,6 @@
 package test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -45,26 +44,23 @@ func TestChangesReachKafka(t *testing.T) {
 	}
 	defer db.Close(context.Background())
 
-	// Note where the topic ends now, so that only new events are read.
+	// Note where the topics end now, so that only new events are read.
 	admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	ends, err := kadm.NewClient(admin).ListEndOffsets(ctx, topic)
+	ends, err := kadm.NewClient(admin).ListEndOffsets(ctx, topic, categoryTopic)
 	if err == nil {
 		err = ends.Error()
 	}
 	if err != nil {
-		t.Fatalf("list offsets of %s: %v", topic, err)
+		t.Fatalf("list offsets: %v", err)
 	}
-	start := map[int32]kgo.Offset{}
-	ends.Each(func(o kadm.ListedOffset) { start[o.Partition] = kgo.NewOffset().At(o.Offset) })
-	if len(start) < 2 {
-		t.Fatalf("topic has %d partitions, want several", len(start))
+	if n := len(ends[topic]); n < 2 {
+		t.Fatalf("topic has %d partitions, want several", n)
 	}
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...),
-		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: start}))
+	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(ends.KOffsets()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +81,25 @@ func TestChangesReachKafka(t *testing.T) {
 		}
 	}
 
+	// The fanout program relies on the key and the op of these events.
+	exec(`INSERT INTO categories (code, name) VALUES ($1, 'Smoke test')`, sku)
+	exec(`INSERT INTO brands (code, name) VALUES ($1, 'Smoke test')`, sku)
+	defer func() {
+		_, _ = db.Exec(context.Background(), `DELETE FROM categories WHERE code = $1`, sku)
+		_, _ = db.Exec(context.Background(), `DELETE FROM brands WHERE code = $1`, sku)
+	}()
+	exec(`UPDATE categories SET name = 'Smoke test, renamed' WHERE code = $1`, sku)
+	for i, record := range readKey(ctx, t, consumer, fmt.Sprintf(`{"code":%q}`, sku), 2) {
+		var e struct{ Op string }
+		if err := json.Unmarshal(record.Value, &e); err != nil || e.Op != []string{"c", "u"}[i] || record.Topic != categoryTopic {
+			t.Fatalf("event %d of the category: op %q in topic %s, %v", i, e.Op, record.Topic, err)
+		}
+	}
+
 	var id int64
 	if err := db.QueryRow(ctx, `
 		INSERT INTO products (sku, name, description, category, brand, price, stock)
-		VALUES ($1, 'Smoke test', $2, 'test', 'test', 10.10, 5) RETURNING id`,
+		VALUES ($1, 'Smoke test', $2, $1, $1, 10.10, 5) RETURNING id`,
 		sku, description).Scan(&id); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
@@ -109,9 +120,9 @@ func TestChangesReachKafka(t *testing.T) {
 	exec(`UPDATE products SET price = 1234567890.05, stock = 4 WHERE id = $1`, id)
 	exec(`DELETE FROM products WHERE id = $1`, id)
 	exec(`INSERT INTO products (id, sku, name, description, category, brand, price, stock)
-		VALUES ($1, $2, 'Smoke test again', 'short', 'test', 'test', 0.01, 1)`, id, sku)
+		VALUES ($1, $2, 'Smoke test again', 'short', $2, $2, 0.01, 1)`, id, sku)
 
-	records := readKey(ctx, t, consumer, id, 4)
+	records := readKey(ctx, t, consumer, fmt.Sprintf(`{"id":%d}`, id), 4)
 
 	inserted := row{ID: id, SKU: sku, Description: description, Price: "10.10", Stock: 5}
 	updated := row{ID: id, SKU: sku, Description: description, Price: "1234567890.05", Stock: 4}
@@ -152,11 +163,10 @@ func TestChangesReachKafka(t *testing.T) {
 	}
 }
 
-// readKey returns the next n records for product id, then checks that no more
+// readKey returns the next n records with this key, then checks that no more
 // follow (a tombstone or a duplicate would be a surprise).
-func readKey(ctx context.Context, t *testing.T, consumer *kgo.Client, id int64, n int) []*kgo.Record {
+func readKey(ctx context.Context, t *testing.T, consumer *kgo.Client, wantKey string, n int) []*kgo.Record {
 	t.Helper()
-	wantKey := fmt.Appendf(nil, `{"id":%d}`, id)
 	var found []*kgo.Record
 
 	poll := func(ctx context.Context) {
@@ -167,7 +177,7 @@ func readKey(ctx context.Context, t *testing.T, consumer *kgo.Client, id int64, 
 			}
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
-			if bytes.Equal(r.Key, wantKey) {
+			if string(r.Key) == wantKey {
 				found = append(found, r)
 			}
 		})

@@ -10,8 +10,8 @@ services:
     image: danielqsj/kafka-exporter:v1.12.0
     command:
       - --kafka.server=kafka:19092
-      - --topic.filter=^cdc[.]public[.]products([.]dlq)?$$
-      - --group.filter=^indexer-
+      - --topic.filter=^cdc[.]public[.](products([.]dlq)?|categories|brands)$$
+      - --group.filter=^(indexer-|fanout$$)
     # It exits if Kafka is not there when it starts.
     restart: unless-stopped
     ports:

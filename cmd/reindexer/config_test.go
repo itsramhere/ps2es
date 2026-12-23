@@ -49,6 +49,8 @@ func TestParseConfig(t *testing.T) {
 		{"switch"},
 		{"build", "-index", "i", "extra"},
 		{"build", "-index", "i", "-force"},
+		{"build", "-index", "i", "-settle-timeout", "1m"},
+		{"switch", "-index", "i", "-settle-timeout", "1s"},
 		{"build", "-index", "i", "-page-size", "0"},
 		{"build", "-index", "products_read"},
 		{"switch", "-index", "products_read", "-force"},

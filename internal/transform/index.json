@@ -12,6 +12,14 @@
       "description": { "type": "text" },
       "category":    { "type": "keyword", "ignore_above": 8191 },
       "brand":       { "type": "keyword", "ignore_above": 8191 },
+      "category_details": { "properties": {
+        "name":        { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } },
+        "description": { "type": "text" }
+      } },
+      "brand_details": { "properties": {
+        "name":        { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } },
+        "description": { "type": "text" }
+      } },
       "price":       { "type": "scaled_float", "scaling_factor": 100 },
       "currency":    { "type": "keyword" },
       "stock":       { "type": "integer" },

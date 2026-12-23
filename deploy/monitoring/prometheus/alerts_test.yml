@@ -22,6 +22,11 @@ tests:
       - &end { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5000x120" }
       - &committed { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "5000x120" }
       - &member { series: 'kafka_consumergroup_members{consumergroup="indexer-products_v1"}', values: "1x120" }
+      # Between changes of names, fanout need not run.
+      - &categories { series: 'kafka_topic_partition_current_offset{topic="cdc.public.categories", partition="0"}', values: "7x120" }
+      - &unused_partition { series: 'kafka_topic_partition_current_offset{topic="cdc.public.brands", partition="0"}', values: "0x120" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.categories", partition="0"}', values: "7x120" }
+      - { series: 'kafka_consumergroup_members{consumergroup="fanout"}', values: "0x120" }
     promql_expr_test: &silent
       - expr: count by (alertname) (count_over_time(ALERTS{alertstate="firing"}[30m]))
         eval_time: 30m
@@ -44,6 +49,10 @@ tests:
       - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="2"}', values: "0+14x120" }
       - { series: 'indexer_commit_to_searchable_seconds_bucket{index="products_v1", le="+Inf"}', values: "0+15x120" }
       - { series: 'indexer_searchable_pending_seconds{index="products_v1"}', values: "1x120" }
+      # Names change all the time too, and each change takes a few minutes.
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.categories", partition="0"}', values: "40+2x120" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.categories", partition="0"}', values: "0+2x120" }
+      - { series: 'kafka_consumergroup_members{consumergroup="fanout"}', values: "1x120" }
     promql_expr_test: *silent
 
   - name: a stack without any change yet needs no indexer
@@ -164,6 +173,62 @@ tests:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 5m
         exp_samples: [{ labels: '{alertname="NoIndexerRunning"}', value: 1 }]
+
+  - name: a category changes and fanout does not run, until somebody starts it
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.categories", partition="0"}', values: "7x20 8x120" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.categories", partition="0"}', values: "7x100 8x40" }
+      - { series: 'kafka_consumergroup_members{consumergroup="fanout"}', values: "0x100 1x40" }
+      - *unused_partition
+    promql_expr_test:
+      - expr: count_over_time(ALERTS{alertstate="firing"}[14m])
+        eval_time: 14m
+        exp_samples: []
+      - expr: fanout:waiting:changes
+        eval_time: 14m
+        exp_samples:
+          - { labels: 'fanout:waiting:changes{topic="cdc.public.categories"}', value: 1 }
+          - { labels: 'fanout:waiting:changes{topic="cdc.public.brands"}', value: 0 }
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 20m
+        exp_samples:
+          - { labels: 'ALERTS{alertname="DetailsNotPassedOn", alertstate="firing", severity="warning"}', value: 1 }
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 27m
+        exp_samples: []
+
+  - name: fanout runs, but is stuck on one change while more arrive
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.brands", partition="0"}', values: "5+1x80" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.brands", partition="0"}', values: "5x80" }
+      - { series: 'kafka_consumergroup_members{consumergroup="fanout"}', values: "1x80" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples: [{ labels: '{alertname="DetailsNotPassedOn"}', value: 1 }]
+
+  - name: changes wait and no fanout has ever run, or it has committed nothing (-1)
+    interval: 15s
+    input_series:
+      - *categories
+      - { series: 'kafka_topic_partition_current_offset{topic="cdc.public.brands", partition="0"}', values: "3x120" }
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.brands", partition="0"}', values: "-1x120" }
+    promql_expr_test:
+      - expr: sum(fanout:waiting:changes)
+        eval_time: 5m
+        exp_samples: [{ labels: '{}', value: 10 }]
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 15m
+        exp_samples: [{ labels: '{alertname="DetailsNotPassedOn"}', value: 1 }]
+
+  - name: scrapes in which the exporter could not read the group
+    interval: 15s
+    input_series:
+      - *categories
+      - { series: 'kafka_consumergroup_current_offset{consumergroup="fanout", topic="cdc.public.categories", partition="0"}', values: "7x60 stale stale stale 7x57" }
+    promql_expr_test: *silent
 
   - name: a dead letter counts for 15 minutes, across a missing scrape
     interval: 15s

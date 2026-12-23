@@ -72,7 +72,7 @@ func (r *reindexer) check(ctx context.Context) error {
 	log.Printf("comparing index %s with Postgres", r.cfg.index)
 	report, err := reconcile.Run(ctx, reconcile.Config{
 		Index: r.cfg.index, Topic: r.cfg.topic, Group: r.cfg.group, Slot: r.cfg.slot,
-		PageSize: reconcile.PageSize, SettleTimeout: reconcile.SettleTimeout, Grace: reconcile.Grace,
+		PageSize: reconcile.PageSize, SettleTimeout: r.cfg.settleTimeout, Grace: reconcile.Grace,
 	}, db, r.kafka, r.es)
 	if err != nil {
 		return fmt.Errorf("could not compare index %s with Postgres: %w", r.cfg.index, err)

@@ -7,7 +7,7 @@ What happened when parts of the stack failed, and how fast the pipeline was.
 
 `make faults` stops and kills each part of the stack while rows keep changing. At the end
 of each test, the test compares every row with its document field by field, and then the
-reconciler does the same with its own code. **In all 15 cases below, both found no
+reconciler does the same with its own code. **In all 18 cases below, both found no
 difference.**
 
 These are the measurements of one run of the whole suite, and one more run for the outages
@@ -15,6 +15,10 @@ of five minutes, on the [machine of the benchmarks](#benchmark-results). Three c
 made roughly 100 to 130 changes a second in all, and one indexer ran unless the table says
 otherwise. A change is one transaction, which makes one or two events. "In step after" is
 the time from the last change until all rows matched.
+
+The three lines about `fanout` come from a later run of the whole suite, on a slower
+machine. All other cases with outages of 30 seconds passed again in that run, now with
+categories and brands being renamed as well. The outages of five minutes were not repeated.
 
 | Fault | What happened | Changes during the test | In step after |
 |---|---|---|---|
@@ -32,6 +36,9 @@ the time from the last change until all rows matched.
 | Kafka killed before a dead letter was sent | The dead letter arrived when Kafka was back | 7,479 | 1.1 s |
 | Postgres stopped for 5 s | Debezium connected again | 1,499 | 0.6 s |
 | Postgres killed for 5 s | The same | 2,264 | 0.7 s |
+| Postgres stopped for 5 s while `fanout` was in the middle of a category | 600 of 3,000 documents had the new name when Postgres went away. All had it in the end | 1,353 | 0.5 s |
+| Postgres killed for 5 s in the same way | 500 of 3,000, then all | 2,082 | 1.1 s |
+| 5 `fanout` processes killed while they worked, and replaced | Kafka waits 10 s before it gives the partitions of a dead one to another | 5,761 | 12.0 s |
 | A malformed event | It went to the dead-letter topic, `NewDeadLetter` fired, and the other events went on | 1,263 | 0.8 s |
 
 The times until the backlog was indexed include the start of Elasticsearch. They do not
@@ -190,6 +197,28 @@ the same machine. As a check, the mean delay until a change is stored agreed wit
 indexer's own metric to within 13 ms in all runs that kept up. That metric
 is not used for the table: its buckets are too coarse for a p99, and for searches it
 follows only about one change a second.
+
+### Names of categories and brands
+
+The results above are from before documents had the details of category and brand. The
+machine was much slower when these were added, so the old numbers cannot be compared with
+new ones. Instead, an indexer from before and one from after ran side by side on the same
+topic, each into its own index, for 33 seconds, five times. Both shared the machine, so
+its speed affected both alike.
+
+| Events indexed in 33 s | 1 | 2 | 3 | 4 | 5 | Sum |
+|---|---|---|---|---|---|---|
+| Before | 6,710 | 8,236 | 6,710 | 7,210 | 7,436 | 36,302 |
+| After | 6,860 | 6,562 | 6,049 | 9,960 | 8,356 | 37,787 |
+
+**No cost was found.** Single runs differ by up to 38% in either direction, so a small cost
+could be hidden. None is expected: Postgres took 0.15 ms for the lookup of a batch, and a
+batch takes seconds in Elasticsearch.
+
+**A new name for a category of 10,000 products was in all documents after 20.4 s and
+20.2 s**, in two runs with nothing else to do. That is the limit of 500 products a second
+that `fanout` has by default. The last touch could be found by a search about half a second
+after it was made.
 
 ### Experiments
 

@@ -13,6 +13,7 @@ import (
 )
 
 type config struct {
+	dsn           string
 	brokers       []string
 	elasticsearch string
 	topic         string
@@ -38,6 +39,8 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	var brokers, metrics string
 	fs := flag.NewFlagSet("indexer", flag.ContinueOnError)
 	fs.SetOutput(out)
+	// The default is not shown, because the environment's may hold a password.
+	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL, of the primary (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
 	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "Elasticsearch URL, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic to read")
@@ -53,6 +56,9 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	}
 	if fs.NArg() > 0 {
 		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if c.dsn == "" {
+		c.dsn = env("DATABASE_URL", pipeline.DatabaseURL)
 	}
 	c.brokers = strings.Split(brokers, ",")
 	var err error

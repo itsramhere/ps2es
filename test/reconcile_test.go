@@ -169,6 +169,8 @@ func TestReconcile(t *testing.T) {
 	healthy := []int64{c.add(), c.add()}
 	missing, renamed, renumbered, hidden, deleted := c.add(), c.add(), c.add(), c.add(), c.add()
 	p := start(t, tg)
+	fanout := startFanout(t)
+	waitPassedOn(t)
 	waitDrained(t, tg)
 	for _, id := range append(healthy, missing, renamed, renumbered, hidden, deleted) {
 		c.waitIndexed(id, true)
@@ -239,7 +241,7 @@ func TestReconcile(t *testing.T) {
 		// These rows change faster than events arrive, so they always differ.
 		// One of them exists only half of the time.
 		stopChurn := c.churn(c.add(), c.unused())
-		changes := startLoad(t)
+		changes := startRenamingLoad(t)
 		changes.wait(t, 20)
 		reconcile(t, tg).expectNoFalseAlarm(t)
 		stopChurn()
@@ -288,6 +290,45 @@ func TestReconcile(t *testing.T) {
 		v.expect(t, inSync, map[string][]string{"stale": {fmt.Sprintf("%d (name)", renamed)}})
 	})
 
+	t.Run("an old name of a category", func(t *testing.T) {
+		c := c.in(t)
+		category := newCategory(t, "old", 2)
+		category.waitNamed(tg, "old", 2)
+		category.rename("new")
+		category.waitNamed(tg, "new", 2)
+		damaged := category.products[0]
+		c.change(damaged, "category_details", map[string]any{"name": "old", "description": ""})
+		damage := map[string][]string{"stale": {fmt.Sprintf("%d (category_details)", damaged)}}
+		reconcile(t, tg).expect(t, differences, damage)
+		reconcile(t, tg, "-repair").expect(t, inSync, damage)
+		reconcile(t, tg).expect(t, inSync, map[string][]string{})
+	})
+
+	t.Run("needs fanout only for changes that wait", func(t *testing.T) {
+		c := c.in(t)
+		category := newCategory(t, "old", 1)
+		category.waitNamed(tg, "old", 1)
+		waitPassedOn(t)
+		fanout.stop()
+		reconcile(t, tg).expect(t, inSync, map[string][]string{})
+
+		end := endsOf(t, categoryTopic)
+		category.rename("new")
+		waitKeys(t, end, fmt.Sprintf(`{"code":%q}`, category.code))
+		before := c.snapshot(category.products...)
+		v := reconcile(t, tg, "-repair", "-settle-timeout", "3s")
+		if v.code != undetermined || !strings.Contains(v.output, "is fanout running?") {
+			t.Errorf("exit code %d, want %d and a message about fanout", v.code, undetermined)
+		}
+		if after := c.snapshot(category.products...); !reflect.DeepEqual(after, before) {
+			t.Errorf("a refused repair changed something:\n%.2000v\n%.2000v", before, after)
+		}
+
+		fanout = startFanout(outer) // it outlives this step
+		reconcile(t, tg).expect(t, inSync, map[string][]string{})
+		category.waitNamed(tg, "new", 1)
+	})
+
 	// Last, because this damage cannot be undone.
 	t.Run("what cannot be repaired", func(t *testing.T) {
 		c := c.in(t)
@@ -320,6 +361,7 @@ func TestReconcile(t *testing.T) {
 		}
 	})
 	p.stop()
+	fanout.stop()
 }
 
 // in returns the catalogue for use in a subtest. The rows live on after it.
@@ -343,7 +385,7 @@ func (c *catalogue) churn(updated, flickering int64) (stop func()) {
 				return
 			}
 			sql := `INSERT INTO products (id, sku, name, description, category, brand, price)
-				VALUES ($1::bigint, 'IT-' || $1::text, '', '', '', '', 1)`
+				VALUES ($1::bigint, 'IT-' || $1::text, '', '', 'it', 'it', 1)`
 			if n%2 == 1 {
 				sql = `DELETE FROM products WHERE id = $1`
 			}

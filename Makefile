@@ -19,10 +19,10 @@ HOST_NETWORK ?= $(filter Linux,$(shell uname))
 COMPOSE_ALL := $(COMPOSE) -f deploy/monitoring.yml $(if $(HOST_NETWORK),-f deploy/monitoring.linux.yml)
 PROMETHEUS_IMAGE = $(shell $(COMPOSE_ALL) config --images prometheus)
 
-# Extra flags for load, index, reconcile or reindex, e.g. make load ARGS="-rate 500 -duration 1m"
+# Extra flags for load, index, fanout, reconcile or reindex, e.g. make load ARGS="-rate 500 -duration 1m"
 ARGS ?=
 
-.PHONY: up down clean monitoring load index reconcile reindex test test-alerts smoke integration faults bench
+.PHONY: up down clean monitoring load index fanout reconcile reindex test test-alerts smoke integration faults bench
 
 up: ## Start the stack and wait until the connector is streaming
 	COMPOSE_IGNORE_ORPHANS=true $(COMPOSE) up -d --wait --wait-timeout 300
@@ -44,6 +44,9 @@ load: ## Run the load generator
 
 index: ## Run the indexer until interrupted
 	go run ./cmd/indexer $(ARGS)
+
+fanout: ## Pass changes of categories and brands on to their products until interrupted
+	go run ./cmd/fanout $(ARGS)
 
 reconcile: ## Compare Elasticsearch with Postgres; ARGS="-repair" also repairs
 	go run ./cmd/reconciler $(ARGS)

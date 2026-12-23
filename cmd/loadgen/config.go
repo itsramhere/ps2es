@@ -32,7 +32,7 @@ func parseConfig(args []string, defaultDSN string, out io.Writer) (config, error
 	fs.Float64Var(&c.rate, "rate", 50, "operations per second across all workers, 0 for unlimited")
 	fs.DurationVar(&c.duration, "duration", 30*time.Second, "how long to run, 0 to run until interrupted")
 	fs.IntVar(&c.workers, "workers", 4, "concurrent workers")
-	fs.StringVar(&mixSpec, "mix", defaultMix, "relative weights of the operations")
+	fs.StringVar(&mixSpec, "mix", defaultMix, "relative weights of the operations; details=N also changes names and descriptions of categories and brands")
 	fs.Uint64Var(&c.seed, "seed", 1, "random seed")
 	fs.IntVar(&c.descriptionSize, "description-size", 4096, "bytes per product description; above about 2000 Postgres stores it out of line (TOAST)")
 	fs.IntVar(&c.vocabulary, "vocabulary", 0, "number of different words in descriptions; 0 makes up every word, so that nearly all differ, which is hard work for Elasticsearch")

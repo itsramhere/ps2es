@@ -9,8 +9,13 @@ under faults and load.
 ```sh
 make load ARGS="-rate 200 -duration 1m -workers 8 -seed 42"
 make load ARGS="-mix insert=10,update=70,delete=10,reinsert=10"
+make load ARGS="-mix insert=40,update=40,delete=9,reinsert=10,details=1"
 go run ./cmd/loadgen -h
 ```
+
+It creates the categories and brands that it uses, if they do not exist. `details` changes
+their names and descriptions. It is off by default, because each such change also updates
+every product concerned, once [`fanout`](#fanout) runs.
 
 It updates and deletes rows that are already in the table, not only its own. Descriptions
 are made of random words, and nearly all of them differ, which is hard work for
@@ -45,6 +50,7 @@ For example, `make up POSTGRES_PORT=15432`. Pass the same value to later targets
 
 ```
 cmd/indexer/         Kafka to Elasticsearch
+cmd/fanout/          passes changes of categories and brands on to their products
 cmd/loadgen/         load generator
 cmd/reconciler/      compares Elasticsearch with Postgres and repairs it
 cmd/reindexer/       builds another index and moves the read alias to it
@@ -52,8 +58,8 @@ internal/cdc/        change event parsing and the version rule
 internal/transform/  the search document and its index mapping
 internal/esbulk/     versioned bulk writes with retries
 internal/esindex/    index creation and the read alias
-internal/pipeline/   defaults and Kafka lookups shared by the commands
-internal/products/   reading the products table
+internal/pipeline/   what the commands share: defaults, reading from Kafka, retries of Postgres
+internal/products/   reading and touching products, with their categories and brands
 internal/bench/      arithmetic of the benchmarks
 internal/reconcile/  finding, confirming and repairing differences
 deploy/              Compose file, connector config, topic and connector setup
@@ -66,8 +72,41 @@ benchmarks/          raw results behind the tables in BENCHMARKS.md
 assets/              the demo in README.md
 ```
 
-`make clean` is needed to apply a change to `001_products.sql`. `make up` applies
-`002_heartbeat.sql` every time.
+`make clean` is needed to apply a change to `001_products.sql`. `make up` applies the
+other two every time.
+
+## Tables
+
+`products.category` and `products.brand` hold codes, and refer to the tables `categories`
+and `brands`:
+
+| Column | Note |
+|---|---|
+| `code` | the primary key, any text |
+| `name` | required |
+| `description` | empty by default |
+| `updated_at` | not set by itself: whoever changes the row sets it |
+
+A category must exist before a product can have it, and cannot be deleted while a product
+has it.
+
+### Upgrading
+
+A database from before these tables existed gets them from `make up`, which fills them with
+the values in use. The name is then the code. Existing indices have no place for the new
+fields, so build another one:
+
+1. Leave the old indexer running. If you no longer have it, build it
+   from an older checkout.
+2. Run `make up`. Creating the foreign keys stops writes to `products` until every row is
+   checked. If another transaction keeps the table busy for 5 seconds, `make up` fails
+   with `lock timeout` and has changed nothing in the tables. Run it again.
+3. Make sure that whatever writes products creates new categories and brands first.
+4. Run `make fanout` in a terminal of its own.
+5. Follow [change the document](#change-the-document) from the build on.
+
+This was tried by hand on a table of 12,000 products under load. All 2,354 searches
+during it succeeded.
 
 ## Change events
 
@@ -113,6 +152,13 @@ the publication too.
 Debezium asks Postgres for changes every 50 ms (`poll.interval.ms`). Its default of 500 ms
 uses a little less CPU time and adds about half a second to the delay.
 
+Changes of the two other tables go to `cdc.public.categories` and `cdc.public.brands`, with
+the key `{"code": "..."}` and the same settings. These tables have the usual replica
+identity, so `before` is absent unless the code itself changes.
+
+Do not use `pg_logical_emit_message` in this database. Debezium sends such messages to the
+topic `cdc.message`, which does not exist here, and stops at the first one.
+
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
 old documents in the index. Use `DELETE`, or run the reconciler with `-repair`
 afterwards.
@@ -128,6 +174,13 @@ One process runs one loop: read a batch, write it to Elasticsearch, send what ca
 never be indexed to the dead-letter topic, commit the offsets. To scale, start
 more processes: they share the topic's partitions, up to one process per
 partition. Ctrl-C or SIGTERM abandons the current batch, which is then read again.
+
+**Category and brand.** The fields `category` and `brand` hold the codes.
+`category_details` and `brand_details` each hold a `name` and a `description`, which the
+indexer reads from Postgres, in one query for each batch. The name can be searched as
+text, and as a whole with `category_details.name.keyword`. If the row is gone, which can
+only be when an old event is read again, the field is absent. `-dsn` must name the
+primary. The indexer refuses a replica, which could give an older name.
 
 **Offsets.** An offset is committed only after every event up to it is indexed,
 superseded by a newer version, or acknowledged by the dead-letter topic. A crash
@@ -151,7 +204,9 @@ minute, and a late update could then bring the row back.
 |---|---|
 | Network, 429, 5xx | retried with backoff until it works; only the failed items are sent again |
 | Kafka is away | the indexer waits and goes on when it is back; it gives up only while it starts. It also stops if it cannot commit for a minute because the change topic is gone, or if that topic was created anew |
+| Postgres is away, stops, is overloaded, or a statement takes a minute | the indexer tries again every second; it gives up only while it starts, after 30 seconds. Other errors of Postgres stop it |
 | One event is malformed, or Elasticsearch cannot parse its document | dead letter; later events continue |
+| Index without fields that the documents have | the indexer refuses to start and names them: [build another index](#reindexing) |
 | Index missing or closed, wrong mapping, access refused | the process stops with an error and commits nothing for that batch |
 
 ### Index and alias
@@ -182,7 +237,7 @@ docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-cons
 
 ### Dead letters
 
-Topic `cdc.public.products.dlq` holds the original key and value, with the headers
+Topic `cdc.public.products.dlq` takes those of the indexer and of `fanout`. It holds the original key and value, with the headers
 `error`, `topic`, `partition` and `offset`. A crash can write the same dead letter
 twice. Until the row changes again, its document stays as it was before the failed
 event. To list them:
@@ -192,6 +247,40 @@ docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-cons
   --bootstrap-server localhost:19092 --topic cdc.public.products.dlq --from-beginning \
   --timeout-ms 5000 --formatter-property print.headers=true --formatter-property print.key=true
 ```
+
+## fanout
+
+```sh
+make fanout
+make fanout ARGS="-rate 1000"
+go run ./cmd/fanout -h
+```
+
+It waits for changes of categories and brands, and touches every product that refers to
+the changed one with `UPDATE products SET id = id`. Debezium sends each of these products
+again, and the indexers write the documents with the new name. One `fanout` serves all
+indices. Leave it running: without it, documents keep old names. Kafka also forgets its
+offsets after a week without it, and it then passes on every change ever made, which does
+no harm but takes long.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-rate` | 500 | most products a second, 0 for no limit |
+| `-batch-rows` | 100 | most products in one transaction, and so locked at once |
+| `-slot` | `debezium_products` | the replication slot to watch |
+| `-dsn`, `-brokers` | the local stack | also `$DATABASE_URL` and `$KAFKA_BROKERS` |
+
+- **Offsets** are committed after every change that was passed on. A crash repeats the last
+  one. Several waiting changes of one category count as one.
+- **A locked product** does not hold up the others of its category, but `fanout` then waits
+  for it before it takes the next change.
+- **The slot.** It pauses, and says so, while Debezium is so far behind that over half of
+  the 2 GB of log is in use, or if the slot does not exist. One touch of a product with a
+  description of 4 KB adds about 5 KB of log.
+- **More than one** share the partitions of the two topics, each with its own `-rate`.
+
+With `-rate 0`, Elasticsearch or Debezium can fall far behind, and searches then show other
+changes late too.
 
 ## Reconciler
 
@@ -241,19 +330,23 @@ command first with `go build -o reconciler ./cmd/reconciler`.
 A change that is still on its way looks the same as damage. Each suspect is
 therefore checked again:
 
-1. Read the row's version (`xmin`), then the current log position.
-2. Wait until every change before that position has gone through Debezium, Kafka
-   and the indexer.
+1. Read the versions (`xmin`) of the row, its category and its brand, then the current
+   log position.
+2. Wait until every change before that position has gone through Debezium and Kafka, until
+   `fanout` has passed on the changes of categories and brands among them, and until the
+   touches it made have gone through Debezium, Kafka and the indexer.
 3. Read the document, then the row.
 
-The difference is real only if the row is still the same version and the document
+The difference is real only if all three are still the same version and the document
 is not newer than the log position. Otherwise the suspect gets another round, three
 in total. A row that keeps changing is then reported as `unsettled`, never as a
 difference, and is not repaired.
 
 If the pipeline makes no progress for `-settle-timeout` (30s), because the indexer,
-Debezium or the replication slot has stopped, the reconciler stops with exit code
-3 and repairs nothing.
+`fanout`, Debezium or the replication slot has stopped, the reconciler stops with exit code
+3 and repairs nothing. `fanout` need not run if no change waits for it. It shows progress
+only when it is done with a category or brand, so for one with more than 15,000 products
+pass a longer time, such as `-settle-timeout 5m`.
 
 Debezium confirms its log position to Postgres every second while this table
 changes, and otherwise after a [heartbeat](#change-events), every 5 seconds. On a
@@ -284,6 +377,9 @@ as `unrepaired`. The usual cause is a row that cannot be indexed: look for it in
   again.
 - `-group` must be the group that fills the index. With another one, the check
   waits for the wrong indexer.
+
+- While names change all the time, it waits for `fanout` in every round. A check of 6,600
+  products took 2 minutes with ten changes of names a second.
 
 ## Reindexing
 
@@ -399,6 +495,9 @@ index. The steps are the same except for these:
 Rows that the check reports as `unsettled` do not count. They changed during the
 check, so another event will write their whole document.
 
+If changes of categories or brands wait, [`fanout`](#fanout) must be running. For a very
+large category, `switch` takes `-settle-timeout` like the reconciler.
+
 A row that cannot be indexed is `missing` in every index and blocks the switch.
 Correct the row in Postgres, or use `-force`. To repair other differences, run
 `make reconcile ARGS="-index products_v2 -repair"`.
@@ -431,6 +530,9 @@ twice, and there the version decides: an event is always newer than a copied row
 whichever arrives first, so a copy never undoes an update or a delete. A
 transaction that is still open while its row is read also wins later. It would
 not if the copy carried the current log position.
+
+The same holds for a category that is renamed during the copy: `fanout` touches its products
+after the noted end, and these events are newer than the copied rows.
 
 A build that stopped starts again from the first row. It keeps the offsets of the
 group: moving them forward would skip the changes to rows that the first attempt
@@ -502,6 +604,9 @@ refresh, once a second by default.
 
 Both delays compare the clock of Postgres with that of the indexer's host.
 
+`fanout` has no metrics of its own. The dashboard shows how many changes of categories and
+brands wait for it.
+
 ### Alerts
 
 | Alert | Meaning | What to do |
@@ -511,7 +616,8 @@ Both delays compare the clock of Postgres with that of the indexer's host.
 | `ReplicationSlotLost` | Postgres dropped log that Debezium had not read. Changes are missing. | `make clean && make up`. This deletes all data. |
 | `IndexerNotCatchingUp` | An indexer runs, but over 1000 events wait and they do not get fewer, or some wait and none is finished. | Read the indexer's output. If Elasticsearch is unavailable, bring it back. Otherwise start another indexer. |
 | `NoIndexerRunning` | Events have waited for 2 minutes and no indexer is in the group, or none has ever run. | `make index`, for that index. If one runs, read its output: Kafka drops an indexer that is stuck in one batch, for example while Elasticsearch is away, once another one joins or leaves. It returns by itself. For a retired index, [delete its group](#reindexing). While the reindexer builds an index, wait. |
-| `NewDeadLetter` | An event of the last 15 minutes could not be indexed. | Look at the [dead letters](#dead-letters) and correct the row. |
+| `DetailsNotPassedOn` | A change of a category or brand has waited for over 10 minutes. Searches show its old name. | `make fanout`. If it runs, read its output: it can be busy with a very large category, wait for a locked product, or have paused because the replication slot is filling up. |
+| `NewDeadLetter` | An event of the last 15 minutes could not be processed. | Look at the [dead letters](#dead-letters) and correct the row. |
 | `SearchableDelayHigh` | For 3 minutes, one change in ten has taken more than 10 seconds to become searchable, or one has waited over a minute. | After an outage, wait for the lag to drain. Otherwise compare the two delays: if only this one is high, Elasticsearch is slow to refresh or search. |
 | `MonitoringSourceDown` | Prometheus gets no data from Kafka or Postgres, so other alerts cannot fire. | Check that the service itself runs, then `make monitoring`. |
 
@@ -521,14 +627,14 @@ Both delays compare the clock of Postgres with that of the indexer's host.
 make test          # unit tests, need no stack
 make test-alerts   # unit tests of the alert rules, need no stack
 make smoke         # changes arrive in Kafka as expected
-make integration   # the programs against the running stack, 3 minutes or more
-make faults        # kills each part of the stack, about 15 minutes
+make integration   # the programs against the running stack, 10 minutes or more
+make faults        # kills each part of the stack, about 27 minutes
 ```
 
 `.github/workflows/ci.yml` runs the first four on every push, with the race detector and
 checks of formatting and `go.mod`.
 
-Do not run `make load` during `make integration`. The tests remove their own
+Do not run `make load` or `make fanout` during `make integration`. The tests remove their own
 rows, indices, topics and groups, but their product events stay in the change
 topic, and one of those rows cannot be indexed, so it leaves dead letters. Several
 tests read the whole topic, so they get slower with every run. After the fault tests
@@ -537,17 +643,18 @@ or a long load, start with `make clean && make up`.
 ## Fault tests
 
 ```sh
-make faults                                     # about 15 minutes
+make faults                                     # about 27 minutes
 make faults ARGS="-run TestKafkaRestart"        # one of them
 make faults ARGS="-run TestElasticsearchOutage -args -outage 5m"
 ```
 
 **These tests stop and kill the containers of this stack.** Do not use the stack
-for anything else meanwhile, and stop your own indexers first. Each test starts what
+for anything else meanwhile, and stop your own indexers and `fanout` first. Each test starts what
 it took down, even if it fails, and `make faults` ends with `make up`. If you
 interrupt it, run `make up` yourself.
 
-Every test changes rows all the time, also during the fault. It ends by comparing
+Every test changes rows all the time, also during the fault, and renames a category or
+brand every second, which a `fanout` passes on. It ends by comparing
 every row with its document, and then the reconciler must report exit code 0.
 
 | Fault | What must happen |
@@ -558,6 +665,8 @@ every row with its document, and then the reconciler must report exit code 0.
 | Debezium is stopped, or killed, until `DebeziumNotReading` fires, more than a minute | The slot is inactive and keeps more log, and Debezium then catches up. |
 | Kafka is stopped, or killed, for 30 seconds, also in the middle of a batch | The indexer waits, commits what it had finished and goes on by itself. |
 | Postgres is stopped, or killed | Debezium connects again, for heartbeats too. |
+| Postgres is stopped, or killed, while `fanout` is in the middle of a category | `fanout` and the indexer wait and go on by themselves. |
+| `fanout` is killed and replaced, 5 times | No product is left out. |
 | A malformed event | It becomes a dead letter, the metrics and `NewDeadLetter` show it, and other events go on. |
 
 `-outage` sets the shortest length for Elasticsearch, Debezium and Kafka. From 4 minutes

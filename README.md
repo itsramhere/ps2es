@@ -15,6 +15,8 @@ in Go writes them to Elasticsearch.
   ([exceptions](DESIGN.md#known-limits)).
 - Repeated, late and reordered events do no harm. A document never goes back to an older
   version of its row, and a deleted product does not come back.
+- Documents hold the name and description of the product's category and brand. When one of
+  these changes, all documents that show it follow.
 - A reconciler compares every row with its document and repairs what differs.
 - Zero-downtime reindexing: builds a second index while searches and writes go on, then
   moves the alias.
@@ -33,6 +35,9 @@ flowchart LR
     ix1 --> dlq[[dead-letter topic]]
     v1 --> alias{{alias products_read}} --> search([searches])
     v2 -.-> alias
+    dbz --> refs[[topics of categories<br>and brands]] --> fan[fanout]
+    fan -- touches the products --> pg
+    pg -. names and descriptions .-> ix1
     pg --> rec[reconciler]
     v1 --> rec
     rec -- touches the row --> pg
@@ -42,9 +47,12 @@ flowchart LR
 1. Debezium reads each committed change from the Postgres log and sends it to Kafka, keyed
    by the row's primary key.
 2. The `indexer` writes the changes to Elasticsearch in batches, with the log position of
-   each change as the document's version. To scale, start more of them.
-3. Searches go through the alias `products_read`, which hides deleted products.
-4. The `reconciler` checks the index against the table, and the `reindexer` replaces the
+   each change as the document's version. It adds the names and descriptions of category
+   and brand, which it reads from Postgres. To scale, start more of them.
+3. When a category or brand changes, `fanout` touches each of its products, so that their
+   documents are written again.
+4. Searches go through the alias `products_read`, which hides deleted products.
+5. The `reconciler` checks the index against the table, and the `reindexer` replaces the
    index. `loadgen` makes test traffic.
 
 [DESIGN.md](DESIGN.md) explains the parts, the guarantees and the design decisions.
@@ -57,7 +65,8 @@ The stack uses about 4 GB of memory, 5 GB with the monitoring.
 ```sh
 make up      # start everything; returns once the connector is streaming
 make smoke   # check that changes arrive in Kafka as expected
-make index   # run the indexer until Ctrl-C (use a second terminal for the rest)
+make index   # run the indexer until Ctrl-C (use other terminals for the rest)
+make fanout  # pass on changes of categories and brands, until Ctrl-C
 make load    # generate traffic (30s by default)
 make reconcile   # compare Elasticsearch with Postgres
 make monitoring  # start the dashboard, http://localhost:3000
@@ -68,6 +77,17 @@ Search through the alias:
 ```sh
 curl -s 'localhost:9200/products_read/_search?q=category:toys&size=3' | jq
 ```
+
+Rename a category, and its products are found under the new name:
+
+```sh
+docker compose -f deploy/docker-compose.yml exec postgres \
+  psql -U postgres catalog -c "UPDATE categories SET name = 'Games' WHERE code = 'toys'"
+curl -s 'localhost:9200/products_read/_search?q=category_details.name:games&size=3' | jq
+```
+
+If you have a stack from before categories and brands had tables of their own, read
+[upgrading](REFERENCE.md#upgrading).
 
 To stop:
 
@@ -82,6 +102,7 @@ make clean   # stop, delete data
 |---|---|
 | `make up` / `make down` / `make clean` | Start the stack, stop it, or stop it and delete its data |
 | `make index` | Run an [indexer](REFERENCE.md#indexer) until interrupted |
+| `make fanout` | Run [fanout](REFERENCE.md#fanout) until interrupted |
 | `make load` | Run the [load generator](REFERENCE.md#load-generator) |
 | `make reconcile` | [Compare](REFERENCE.md#reconciler) the index with the table |
 | `make reconcile ARGS="-repair"` | Check, repair, check again |
@@ -101,18 +122,21 @@ make clean   # stop, delete data
 | Delay from commit to search, p50 | 0.6 s | 0.7 to 0.9 s |
 | Delay from commit to search, p99 | 1.1 s | 1.3 to 1.6 s |
 
+A new name for a category of 10,000 products was in all its documents after 20 seconds, at
+the default limit of 500 products a second.
+
 At 400 and 600 operations/s, one indexer kept up in one of two runs, and at 800 in none.
 These numbers are from a small 4-core virtual machine that ran everything at once, so they
 are not a general capability claim. [BENCHMARKS.md](BENCHMARKS.md#benchmark-results) has all
 results and what they depend on.
 
 The [fault tests](BENCHMARKS.md#fault-results) stop and kill each part of the stack while
-rows keep changing. In all 15 cases, no difference between table and index was found.
+rows keep changing. In all 18 cases, no difference between table and index was found.
 
 ## Project structure
 
 ```
-cmd/          indexer, loadgen, reconciler, reindexer
+cmd/          indexer, fanout, loadgen, reconciler, reindexer
 internal/     shared Go packages
 deploy/       Compose file, connector setup, mappings, monitoring
 migrations/   Postgres schema
@@ -129,8 +153,8 @@ The [full layout](REFERENCE.md#layout) is in the reference.
 make test          # unit tests, need no stack
 make test-alerts   # unit tests of the alert rules, need no stack
 make smoke         # changes arrive in Kafka as expected
-make integration   # the programs against the running stack, 3 minutes or more
-make faults        # kills each part of the stack, about 15 minutes
+make integration   # the programs against the running stack, 10 minutes or more
+make faults        # kills each part of the stack, about 27 minutes
 make bench         # throughput and delay, about an hour
 ```
 
@@ -149,6 +173,7 @@ GitHub runs all but the last two on every push.
 - `TRUNCATE` is not supported. Use `DELETE`, or run the reconciler with `-repair`.
 - If Debezium is away until Postgres has kept 2 GB of log, changes are lost to the pipeline.
 - A new column needs code.
-- The change topic only grows, until `make clean`.
+- A changed category or brand reaches its products one after another, not all at once.
+- The change topics only grow, until `make clean`.
 
 [All known limits](DESIGN.md#known-limits).
