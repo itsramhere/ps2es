@@ -66,6 +66,7 @@ func run(ctx context.Context, cfg config, out io.Writer) error {
 		return fmt.Errorf("read existing ids: %w", err)
 	}
 
+	words := vocabulary(cfg.vocabulary)
 	workers := make([]*worker, cfg.workers)
 	for i := range workers {
 		workers[i] = &worker{
@@ -73,6 +74,7 @@ func run(ctx context.Context, cfg config, out io.Writer) error {
 			rand:            rand.New(rand.NewPCG(cfg.seed, uint64(i))),
 			mix:             cfg.mix,
 			descriptionSize: cfg.descriptionSize,
+			words:           words,
 		}
 	}
 	for _, id := range ids {

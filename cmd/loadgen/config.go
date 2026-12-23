@@ -17,6 +17,7 @@ type config struct {
 	mix             mix
 	seed            uint64
 	descriptionSize int
+	vocabulary      int
 }
 
 const defaultMix = "insert=40,update=40,delete=10,reinsert=10"
@@ -34,6 +35,7 @@ func parseConfig(args []string, defaultDSN string, out io.Writer) (config, error
 	fs.StringVar(&mixSpec, "mix", defaultMix, "relative weights of the operations")
 	fs.Uint64Var(&c.seed, "seed", 1, "random seed")
 	fs.IntVar(&c.descriptionSize, "description-size", 4096, "bytes per product description; above about 2000 Postgres stores it out of line (TOAST)")
+	fs.IntVar(&c.vocabulary, "vocabulary", 0, "number of different words in descriptions; 0 makes up every word, so that nearly all differ, which is hard work for Elasticsearch")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -64,6 +66,8 @@ func (c config) validate() error {
 		return errors.New("workers must be between 1 and 90")
 	case c.descriptionSize < 1 || c.descriptionSize > 1<<20:
 		return errors.New("description-size must be between 1 and 1048576")
+	case c.vocabulary < 0 || c.vocabulary > 1_000_000:
+		return errors.New("vocabulary must be between 0 and 1000000")
 	case c.mix.total() == 0:
 		return errors.New("mix must give at least one operation a positive weight")
 	}

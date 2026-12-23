@@ -39,6 +39,7 @@ type worker struct {
 	rand            *rand.Rand
 	mix             mix
 	descriptionSize int
+	words           []string // descriptions use only these, if there are any
 	ids             []int64
 	stats           stats
 }
@@ -142,7 +143,7 @@ func (w *worker) update(ctx context.Context, id int64) error {
 	// Usually the description is left alone, which is the unchanged-TOAST case.
 	var description *string
 	if w.rand.IntN(10) == 0 {
-		d := randomText(w.rand, w.descriptionSize)
+		d := randomText(w.rand, w.descriptionSize, w.words)
 		description = &d
 	}
 	return affectedOne(w.db.Exec(ctx, `
@@ -191,7 +192,7 @@ func (w *worker) product() []any {
 	})
 	return []any{
 		choose(w.rand, adjectives) + " " + choose(w.rand, nouns),
-		randomText(w.rand, w.descriptionSize),
+		randomText(w.rand, w.descriptionSize, w.words),
 		choose(w.rand, categories),
 		choose(w.rand, brands),
 		w.price(),
@@ -200,17 +201,38 @@ func (w *worker) product() []any {
 	}
 }
 
-// randomText returns exactly n bytes of space-separated words.
-func randomText(r *rand.Rand, n int) string {
+// randomText returns exactly n bytes of space-separated words, chosen from words
+// or, if that is empty, made up on the spot.
+func randomText(r *rand.Rand, n int, words []string) string {
 	var b strings.Builder
 	b.Grow(n + 16)
 	for b.Len() < n {
-		for range 3 + r.IntN(8) {
-			b.WriteByte(byte('a' + r.IntN(26)))
+		if len(words) > 0 {
+			b.WriteString(choose(r, words))
+		} else {
+			b.WriteString(randomWord(r))
 		}
 		b.WriteByte(' ')
 	}
 	return b.String()[:n]
+}
+
+func randomWord(r *rand.Rand) string {
+	word := make([]byte, 3+r.IntN(8))
+	for i := range word {
+		word[i] = byte('a' + r.IntN(26))
+	}
+	return string(word)
+}
+
+// vocabulary returns n words, the same ones in every run.
+func vocabulary(n int) []string {
+	r := rand.New(rand.NewPCG(0, 0))
+	words := make([]string, n)
+	for i := range words {
+		words[i] = randomWord(r)
+	}
+	return words
 }
 
 // existingIDs returns up to limit ids already in the table, so that a run can

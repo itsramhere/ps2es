@@ -1,5 +1,5 @@
-# "make test-alerts" runs the tests in alerts_test.yml. The README explains each
-# alert and what to do.
+# "make test-alerts" runs the tests in alerts_test.yml. REFERENCE.md explains
+# each alert and what to do.
 groups:
   - name: pipeline
     rules:

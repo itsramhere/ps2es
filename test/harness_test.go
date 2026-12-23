@@ -1,4 +1,4 @@
-//go:build integration || faults
+//go:build integration || faults || bench
 
 package test
 
@@ -41,6 +41,7 @@ var (
 	indexerBinary    string
 	reconcilerBinary string
 	reindexerBinary  string
+	loadgenBinary    string
 	db               *pgxpool.Pool
 	kafka            *kgo.Client
 	admin            *kadm.Client
@@ -54,13 +55,14 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		// Real processes, not "go run", so that signals and exit codes get through.
-		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler", "../cmd/reindexer").CombinedOutput(); err != nil {
+		if out, err := exec.Command("go", "build", "-o", dir, "../cmd/indexer", "../cmd/reconciler", "../cmd/reindexer", "../cmd/loadgen").CombinedOutput(); err != nil {
 			log.Printf("build: %v\n%s", err, out)
 			return 1
 		}
 		indexerBinary = filepath.Join(dir, "indexer")
 		reconcilerBinary = filepath.Join(dir, "reconciler")
 		reindexerBinary = filepath.Join(dir, "reindexer")
+		loadgenBinary = filepath.Join(dir, "loadgen")
 		if db, err = pgxpool.New(context.Background(), databaseURL); err != nil {
 			log.Print(err)
 			return 1
@@ -329,6 +331,40 @@ func (p *process) stop() map[string]int {
 		counts[m[1]], _ = strconv.Atoi(m[2])
 	}
 	return counts
+}
+
+// metricsAddress waits until the indexer has said where its metrics are.
+func metricsAddress(t *testing.T, p *process) string {
+	t.Helper()
+	var address string
+	eventually(t, "metrics address", func() error {
+		m := regexp.MustCompile(`metrics on (\S+)`).FindStringSubmatch(p.output.String())
+		if m == nil {
+			return fmt.Errorf("not in the output")
+		}
+		address = m[1]
+		return nil
+	})
+	return address
+}
+
+// scrape returns the indexer's series with their labels, except the index.
+func scrape(t *testing.T, address string) map[string]float64 {
+	t.Helper()
+	resp, err := http.Get(address)
+	must(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	must(t, err)
+	values := map[string]float64{}
+	for line := range strings.Lines(string(body)) {
+		if name, value, found := strings.Cut(strings.TrimSpace(line), "} "); found {
+			name = regexp.MustCompile(`index="[^"]*",?`).ReplaceAllString(name+"}", "")
+			values[strings.TrimSuffix(name, "{}")], err = strconv.ParseFloat(value, 64)
+			must(t, err)
+		}
+	}
+	return values
 }
 
 // lag returns how many events the group has committed and how many are left.

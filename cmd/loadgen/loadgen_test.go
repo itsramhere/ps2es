@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -60,6 +61,7 @@ func TestParseConfig(t *testing.T) {
 		{"-workers", "0"},
 		{"-workers", "91"},
 		{"-description-size", "0"},
+		{"-vocabulary", "-1"},
 		{"-mix", "insert=0"},
 		{"-mix", "nonsense"},
 		{"stray"},
@@ -105,8 +107,21 @@ func TestSeedRepeatsChoices(t *testing.T) {
 func TestRandomTextLength(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	for _, n := range []int{1, 100, 8192} {
-		if got := len(randomText(r, n)); got != n {
+		if got := len(randomText(r, n, nil)); got != n {
 			t.Errorf("length %d, want %d", got, n)
+		}
+	}
+}
+
+func TestVocabularyLimitsWords(t *testing.T) {
+	words := vocabulary(50)
+	if !slices.Equal(words, vocabulary(50)) {
+		t.Error("the vocabulary changes between runs")
+	}
+	text := strings.Fields(randomText(rand.New(rand.NewPCG(1, 1)), 4096, words))
+	for _, word := range text[:len(text)-1] { // the last one may be cut off
+		if !slices.Contains(words, word) {
+			t.Fatalf("%q is not in the vocabulary", word)
 		}
 	}
 }

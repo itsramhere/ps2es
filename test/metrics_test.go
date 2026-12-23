@@ -11,48 +11,12 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 )
-
-// metricsAddress waits until the indexer has said where its metrics are.
-func metricsAddress(t *testing.T, p *process) string {
-	t.Helper()
-	var address string
-	eventually(t, "metrics address", func() error {
-		m := regexp.MustCompile(`metrics on (\S+)`).FindStringSubmatch(p.output.String())
-		if m == nil {
-			return fmt.Errorf("not in the output")
-		}
-		address = m[1]
-		return nil
-	})
-	return address
-}
-
-// scrape returns the indexer's series with their labels, except the index.
-func scrape(t *testing.T, address string) map[string]float64 {
-	t.Helper()
-	resp, err := http.Get(address)
-	must(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	must(t, err)
-	values := map[string]float64{}
-	for line := range strings.Lines(string(body)) {
-		if name, value, found := strings.Cut(strings.TrimSpace(line), "} "); found {
-			name = regexp.MustCompile(`index="[^"]*",?`).ReplaceAllString(name+"}", "")
-			values[strings.TrimSuffix(name, "{}")], err = strconv.ParseFloat(value, 64)
-			must(t, err)
-		}
-	}
-	return values
-}
 
 // committedAt gives a hand-made event the time of its commit.
 func committedAt(r *kgo.Record, at time.Time) *kgo.Record {
