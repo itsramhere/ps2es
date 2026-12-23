@@ -1,6 +1,6 @@
 # Postgres to Elasticsearch sync pipeline
 
-[![CI](https://github.com/itsramhere/elastic-proj/actions/workflows/ci.yml/badge.svg)](https://github.com/itsramhere/elastic-proj/actions/workflows/ci.yml)
+[![CI](https://github.com/itsramhere/ps2es/actions/workflows/ci.yml/badge.svg)](https://github.com/itsramhere/ps2es/actions/workflows/ci.yml)
 
 Keeps an Elasticsearch index in step with a Postgres table of products, using change data
 capture: Debezium reads the Postgres log, Kafka carries the changes, and an indexer written
