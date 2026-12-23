@@ -40,20 +40,12 @@ those of the benchmark. [Fault tests](REFERENCE.md#fault-tests) says how to repe
 
 ## Benchmark results
 
-`make bench` made these numbers in 59 minutes ([how to run it](REFERENCE.md#benchmarks)).
+`make bench` made these numbers ([how to run it](REFERENCE.md#benchmarks)).
 **They describe one small virtual machine, not the pipeline in general.** It has 4 cores
 (Intel Xeon, 2.1 GHz) and 16 GB of memory, runs Linux, and carried every part at once:
 Postgres, Debezium, Kafka, Elasticsearch with a heap of 512 MB, the indexers, the load and
 the measurement. The monitoring was off. Each point was measured three times, in a new
-random order each time and after a warm-up. The tables give the median and the range. The
-raw results are in [`benchmarks/results.jsonl`](benchmarks/results.jsonl).
-
-One more round, a few hours later on a fresh stack, shows how far to trust the ranges
-([`benchmarks/repeat.jsonl`](benchmarks/repeat.jsonl)). It led to the same conclusions, but
-some values lay outside the ranges below. Throughput differed from the medians by up to
-17%, and batches of 10 were then 19% slower than the baseline. The delays differed by up to
-12%, except at 600 operations/s, close to the limit of one indexer: there p50 was 4.12 s
-and p99 7.57 s.
+random order each time and after a warm-up. The tables give the median and the range.
 
 ### Throughput
 
@@ -87,6 +79,12 @@ The baseline has the defaults: batches of up to 1000 events, bulk requests of up
 | Descriptions of 10,000 different words | 2,778 | 2,625 to 3,038 | 930 | 1.3 |
 | The same, 4 indexers | 3,929 | 3,906 to 4,274 | 242 | 2.3 |
 
+The raw results are in [`benchmarks/results.jsonl`](benchmarks/results.jsonl). One more round,
+a few hours later on a fresh stack, shows how far to trust the ranges
+([`benchmarks/repeat.jsonl`](benchmarks/repeat.jsonl)). It led to the same conclusions, but
+some values lay outside the ranges above. Throughput differed from the medians by up to
+17%, and batches of 10 were then 19% slower than the baseline.
+
 **One indexer is limited by one thread of Elasticsearch.** An indexer sends one bulk
 request at a time, and Elasticsearch works on it in one thread. In the baseline that
 thread was busy 93% of the time, while the whole machine was 44% busy and the indexer
@@ -101,12 +99,12 @@ the absolute numbers as those of a hard case.
 
 **The batch size hardly matters, unless it is very small.** From 10 to 5000 events, the
 medians are within 7% of each other, and only for batches of 10 does the range not overlap
-with that of the baseline. The work is in the documents, not in the requests. The limits also do not always
-apply. One fetch from Kafka brings at most 1 MiB for each partition, the default of the
-client library, which is about 155 of these events. So 6 partitions give batches of 930
-events whatever `-batch-records` says above that, and one partition gives 158. The
-documents of a batch of 930 have 3.2 MiB, so `-batch-bytes` splits it only below that
-size.
+with that of the baseline. The work is in the documents, not in the requests. The limits
+also do not always apply. One fetch from Kafka brings at most 1 MiB for each partition, the
+default of the client library, which is about 155 of these events. So 6 partitions give
+batches of 930 events whatever `-batch-records` says above that, and one partition gives
+158. The documents of a batch of 930 have 3.2 MiB, so `-batch-bytes` splits it only below
+that size.
 
 **More indexers help, up to one for each partition.** Two were 1.7 times as fast as one,
 and four 2.1 times. A second indexer on a topic with one partition does nothing, and four
@@ -125,39 +123,59 @@ operations make eleven changes, because a re-insert is two. **Every** change of 
 60 seconds is measured, from its commit in Postgres until a search returns it or a newer
 version of its row.
 
-| Load, operations/s | Changes measured | p50 | p99 | Machine busy |
+The whole benchmark ran twice, each time on a fresh stack, and the two runs differ a lot.
+Both are shown, with three rounds each. The raw results are in
+[`benchmarks/delay-1.jsonl`](benchmarks/delay-1.jsonl) and
+[`benchmarks/delay-2.jsonl`](benchmarks/delay-2.jsonl).
+
+| Load, operations/s | p50, first stack | p99, first stack | p50, second stack | p99, second stack |
 |---|---|---|---|---|
-| 50 | 9,868 | 1.08 s (1.06 to 1.10) | 1.84 s (1.83 to 1.87) | 25% |
-| 200 | 39,622 | 1.21 s (1.17 to 1.23) | 2.05 s (2.03 to 2.07) | 38% |
-| 400 | 79,005 | 1.64 s (1.49 to 1.66) | 2.86 s (2.48 to 3.07) | 57% |
-| 600 | 117,912 | 3.20 s (2.90 to 4.42) | 5.21 s (5.18 to 6.94) | 70% |
-| 800 | 156,698 | fell behind in all 3 runs | | 73% |
-| 200, index refreshed every 200 ms | 39,613 | 0.72 s (0.68 to 0.72) | 1.22 s (1.20 to 1.23) | 43% |
+| 50 | 0.61 s (0.61 to 0.61) | 1.12 s (1.12 to 1.13) | 0.62 s (0.62 to 0.64) | 1.14 s (1.14 to 1.16) |
+| 200 | 0.73 s (0.72 to 0.74) | 1.31 s (1.29 to 1.33) | 0.89 s (0.89 to 0.90) | 1.64 s (1.58 to 1.77) |
+| 400 | 1.06 s (1.00 to 1.22) | 2.15 s (1.89 to 2.41) | fell behind | |
+| 600 | 2.55 s (1.95 to 3.28) | 5.48 s (3.41 to 6.20) | fell behind | |
+| 800 | fell behind | | fell behind | |
+| 200, index refreshed every 200 ms | 0.21 s (0.20 to 0.21) | 0.36 s (0.35 to 0.37) | 0.24 s (0.23 to 0.25) | 0.44 s (0.43 to 0.47) |
 
-At 800 operations/s, which is 870 changes/s, more changes arrived than one indexer can
-index. The delay grew by 5 to 9 seconds during the minute, so a percentile would only tell
-how long the test was.
+"Fell behind" means in every round. More changes arrived than one indexer could index, and
+the delay grew during the minute, so a percentile would only tell how long the test was. On
+the first stack it grew by 3 to 4 seconds at 800. On the second it grew by 6 to 10 seconds
+at 400, and by 28 to 72 seconds above that.
 
-The time goes to three stages. These are medians for one change at each stage, so they do
-not add up exactly:
+**Elasticsearch is not equally fast after every start.** On the second stack it used 1.7
+times as much CPU time for the same load of 200 operations/s, from the first minute on. The
+other parts used about as much as before. To test this, Elasticsearch was restarted three
+times and given the same load of 400 operations/s each time. The p50 was 1.14 s, 9.00 s and
+1.08 s ([`benchmarks/restarts.jsonl`](benchmarks/restarts.jsonl)), and the slow process
+fell behind. Why some processes are slower is not known. The conclusion is that one indexer
+keeps up with 200 operations/s in every run, and with 400 to 600 only in some.
+
+One round at 800 on the first stack gave no result, so that value has two rounds. The
+index had all changes, but the benchmark's searches stopped showing new ones. The cause
+was not found, and nine more runs at 800 did not show it again.
+
+The time goes to three stages. These are medians for one change at each stage on the first
+stack, so they do not add up exactly:
 
 | Load, operations/s | Commit to Kafka | Commit to stored in Elasticsearch | Stored to found by a search | Mean time of one refresh |
 |---|---|---|---|---|
-| 50 | 498 ms | 531 ms | 539 ms | 29 ms |
-| 200 | 442 ms | 506 ms | 652 ms | 107 ms |
-| 400 | 392 ms | 521 ms | 1,067 ms | 356 ms |
-| 600 | 393 ms | 618 ms | 2,410 ms | 996 ms |
-| 200, index refreshed every 200 ms | 478 ms | 546 ms | 163 ms | 42 ms |
+| 50 | 45 ms | 66 ms | 538 ms | 23 ms |
+| 200 | 35 ms | 57 ms | 661 ms | 98 ms |
+| 400 | 29 ms | 58 ms | 989 ms | 289 ms |
+| 600 | 30 ms | 73 ms | 2,426 ms | 1,038 ms |
+| 200, index refreshed every 200 ms | 36 ms | 58 ms | 142 ms | 28 ms |
 
-**Two waits dominate, and both are settings.** Under light load a change waits about half
-a second in the median, and up to a second, for Debezium, which collects changes in rounds
-(`poll.interval.ms`, 500 ms by default), and then about half a second for the next refresh
-of Elasticsearch, once a second by default. The work itself is a small part: from Kafka to
-stored takes about 30 to 65 ms. Both waits were tested. A refresh every 200 ms cut the
-third stage from 652 to 163 ms. With `poll.interval.ms` at 50, the first stage fell from
-461 to 36 ms and the median of the whole from 1,246 to 758 ms. The defaults stay as they
-are. Shorter intervals make more and smaller batches, which costs CPU time (the machine
-was 48% busy instead of 41%), and a second is enough for a catalogue.
+**Most of the delay is the wait for the next refresh.** Elasticsearch refreshes once a
+second by default, so a change waits about half a second under light load. The rest is
+short: a change is stored after about 60 to 70 ms. A refresh every 200 ms cut the median
+of the whole from 0.73 to 0.21 s. The default stays, because a second is enough for a
+catalogue.
+
+**Debezium asks for changes every 50 ms.** Its own default for `poll.interval.ms` is 500,
+and a change then waited about half a second in the median, and up to a second, before it
+reached Kafka. In runs that took turns, 50 ms cut the median of the whole from 1.25 to
+0.76 s, and the machine was 48% busy instead of 41% ([experiments](#experiments)). The
+delay runs in `results.jsonl` and `repeat.jsonl` are from before this change, with 500 ms.
 
 **Under heavy load the refresh becomes slow.** It has to write out all new text, and at
 600 operations/s one refresh took a second itself. This is the same limit as in the
@@ -166,10 +184,10 @@ throughput runs.
 **How exact this is.** The benchmark reads every event from Kafka for the time of its
 commit, and asks the index every 20 ms for the writes that it has not seen yet. A change
 is therefore noticed late, never early. The error is at most the time from one question to
-the next answer: about 25 ms in the median, and 30 to 65 ms at the 99th percentile. The
+the next answer: about 25 ms in the median, and 30 to 70 ms at the 99th percentile. The
 commit time is rounded down to a millisecond. Postgres and the benchmark use the clock of
 the same machine. As a check, the mean delay until a change is stored agreed with the
-indexer's own metric to within 12 ms up to 400 operations/s, and 40 ms at 600. That metric
+indexer's own metric to within 13 ms in all runs that kept up. That metric
 is not used for the table: its buckets are too coarse for a p99, and for searches it
 follows only about one change a second.
 
@@ -183,8 +201,8 @@ end can make their numbers up to about 10% too low.
 
 | Change | Result |
 |---|---|
-| `poll.interval.ms` of 50 in `deploy/connector.json`, then `make up`. 200 operations/s | Commit to Kafka 36 ms (35 to 37), found by a search after 0.76 s (0.75 to 0.81), p99 1.37 s (1.37 to 1.46) |
-| The default of 500, in turns with the line above | Commit to Kafka 461 ms (445 to 472), found by a search after 1.25 s (1.21 to 1.26), p99 2.11 s (2.08 to 2.18) |
+| `poll.interval.ms` of 50, as it is now. 200 operations/s | Commit to Kafka 36 ms (35 to 37), found by a search after 0.76 s (0.75 to 0.81), p99 1.37 s (1.37 to 1.46) |
+| Debezium's default of 500, in turns with the line above | Commit to Kafka 461 ms (445 to 472), found by a search after 1.25 s (1.21 to 1.26), p99 2.11 s (2.08 to 2.18) |
 | `"index": false` for `description` in `internal/transform/index.json`. One indexer | 8,017 events/s (6,894 to 8,515) |
 | The same, two indexers | 11,706 events/s (11,384 to 13,367) |
 | The same, four indexers | 11,927 events/s (11,400 to 13,995) |

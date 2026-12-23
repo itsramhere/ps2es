@@ -1,5 +1,7 @@
 # Postgres to Elasticsearch sync pipeline
 
+[![CI](https://github.com/itsramhere/elastic-proj/actions/workflows/ci.yml/badge.svg)](https://github.com/itsramhere/elastic-proj/actions/workflows/ci.yml)
+
 Keeps an Elasticsearch index in step with a Postgres table of products, using change data
 capture: Debezium reads the Postgres log, Kafka carries the changes, and an indexer written
 in Go writes them to Elasticsearch.
@@ -94,15 +96,15 @@ make clean   # stop, delete data
 |---|---|---|---|
 | Events indexed per second, from a backlog | 826 | 1,369 | 1,698 |
 
-| Load, operations/s (1 indexer) | 50 | 200 | 600 |
-|---|---|---|---|
-| Delay from commit to search, p50 | 1.08 s | 1.21 s | 3.20 s |
-| Delay from commit to search, p99 | 1.84 s | 2.05 s | 5.21 s |
+| Load, operations/s (1 indexer) | 50 | 200 |
+|---|---|---|
+| Delay from commit to search, p50 | 0.6 s | 0.7 to 0.9 s |
+| Delay from commit to search, p99 | 1.1 s | 1.3 to 1.6 s |
 
-At 800 operations/s one indexer fell behind. These are medians of three runs on a small
-4-core virtual machine that ran everything at once, so they are not a general capability
-claim. In a repeat round, the delays at 600 operations/s were longer: 4.12 s and 7.57 s.
-[BENCHMARKS.md](BENCHMARKS.md#benchmark-results) has all results.
+At 400 and 600 operations/s, one indexer kept up in one of two runs, and at 800 in none.
+These numbers are from a small 4-core virtual machine that ran everything at once, so they
+are not a general capability claim. [BENCHMARKS.md](BENCHMARKS.md#benchmark-results) has all
+results and what they depend on.
 
 The [fault tests](BENCHMARKS.md#fault-results) stop and kill each part of the stack while
 rows keep changing. In all 15 cases, no difference between table and index was found.
@@ -136,11 +138,13 @@ make bench         # throughput and delay, about an hour
 else meanwhile. Read [tests](REFERENCE.md#tests), [fault tests](REFERENCE.md#fault-tests)
 and [benchmarks](REFERENCE.md#benchmarks) before the longer ones.
 
+GitHub runs all but the last two on every push.
+
 ## Limitations
 
 - For local development only: no real passwords, no encryption, one Kafka broker and one
   Elasticsearch node.
-- The index is behind the table, by about a second or two under normal load.
+- The index is behind the table, by about a second under normal load.
 - Changes of one transaction do not appear together.
 - `TRUNCATE` is not supported. Use `DELETE`, or run the reconciler with `-repair`.
 - If Debezium is away until Postgres has kept 2 GB of log, changes are lost to the pipeline.

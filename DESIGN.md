@@ -18,7 +18,7 @@ use each part.
 
 **What it does not guarantee**
 
-- The index is behind the table, by about a second or two under normal load. A search
+- The index is behind the table, by about a second under normal load. A search
   right after a commit does not find the change yet.
 - Changes of one transaction do not appear together. Each row arrives by itself.
 

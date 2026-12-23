@@ -110,6 +110,9 @@ the slot would be lost although Debezium runs. The heartbeats go to the topic
 other database that this pipeline is pointed at needs the table and its place in
 the publication too.
 
+Debezium asks Postgres for changes every 50 ms (`poll.interval.ms`). Its default of 500 ms
+uses a little less CPU time and adds about half a second to the delay.
+
 Debezium does not send `TRUNCATE` by default, so truncating the table leaves the
 old documents in the index. Use `DELETE`, or run the reconciler with `-repair`
 afterwards.
@@ -521,6 +524,9 @@ make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 3 minutes or more
 make faults        # kills each part of the stack, about 15 minutes
 ```
+
+`.github/workflows/ci.yml` runs the first four on every push, with the race detector and
+checks of formatting and `go.mod`.
 
 Do not run `make load` during `make integration`. The tests remove their own
 rows, indices, topics and groups, but their product events stay in the change

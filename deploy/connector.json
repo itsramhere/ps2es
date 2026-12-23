@@ -15,6 +15,7 @@
   "table.include.list": "public.products",
   "topic.prefix": "cdc",
   "snapshot.mode": "initial",
+  "poll.interval.ms": "50",
 
   "heartbeat.interval.ms": "5000",
   "heartbeat.action.query": "INSERT INTO debezium_heartbeat (id, beat_at) VALUES (1, now()) ON CONFLICT (id) DO UPDATE SET beat_at = EXCLUDED.beat_at",

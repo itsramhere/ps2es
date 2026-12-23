@@ -140,15 +140,19 @@ func measureDelay(t *testing.T, p delayPoint, length time.Duration) delayRun {
 	made, rate := loadSummary(t, generator)
 
 	within(t, 5*time.Minute, "all changes in Kafka", func() error {
+		must(t, watch.failure())
 		if seen := watch.count(); seen != made {
 			return fmt.Errorf("%d of %d", seen, made)
 		}
 		return nil
 	})
 	waitDrained(t, tg)
-	eventually(t, "the last write in a search", func() error { return watch.caughtUp(t.Context(), tg.index) })
+	eventually(t, "the last write in a search", func() error {
+		must(t, watch.failure())
+		return watch.caughtUp(t.Context(), tg.index)
+	})
 	watch.stop()
-	must(t, watch.err)
+	must(t, watch.failure())
 	all, err := bench.Match(watch.changes, watch.sightings, watch.checkpoints)
 	must(t, err)
 	reconcile(t, tg).expect(t, inSync, map[string][]string{})
@@ -283,6 +287,13 @@ func (o *observer) fail(ctx context.Context, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.err = err
+}
+
+// failure returns the error that ended one of the observer's loops, if any.
+func (o *observer) failure() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err
 }
 
 func (o *observer) follow(ctx context.Context, consumer *kgo.Client) error {

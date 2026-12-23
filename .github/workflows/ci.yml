@@ -1,0 +1,55 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces a run that is still going.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Formatting
+        run: |
+          gofmt -d .
+          test -z "$(gofmt -l .)"
+      - name: Module files
+        run: go mod tidy -diff
+      - name: Vet
+        run: |
+          go vet ./...
+          for tag in smoke integration faults bench; do go vet -tags "$tag" ./test; done
+      - name: Unit tests
+        run: go test -race ./...
+      - name: Alert rules
+        run: make test-alerts
+
+  integration:
+    name: Integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Start the stack
+        run: make up
+      - name: Smoke test
+        run: make smoke
+      - name: Integration tests
+        run: make integration
+      - name: Logs of the stack
+        if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200
