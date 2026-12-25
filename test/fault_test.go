@@ -14,9 +14,6 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,20 +42,15 @@ func takeDown(t *testing.T, how, service string) {
 // beforeBulk returns the URL of a proxy to Elasticsearch that calls do before it
 // passes on a bulk request with this body.
 func beforeBulk(t *testing.T, do func(body string)) string {
-	u, err := url.Parse(elasticsearchNodes[0])
-	must(t, err)
-	proxy := httputil.NewSingleHostReverseProxy(u)
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return inFrontOfElasticsearch(t, func(w http.ResponseWriter, r *http.Request, node http.Handler) {
 		if strings.HasSuffix(r.URL.Path, "/_bulk") {
 			// The server notices a lost client only once the body is read.
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			do(string(body))
 		}
-		proxy.ServeHTTP(w, r)
-	}))
-	t.Cleanup(s.Close)
-	return s.URL
+		node.ServeHTTP(w, r)
+	}).URL
 }
 
 // Every kill hits a batch of new changes that Elasticsearch has not seen. Changes

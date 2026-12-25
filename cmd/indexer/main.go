@@ -73,7 +73,7 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 
-	events, err := pipeline.NewConsumer(cfg.brokers, cfg.group, cfg.dlq, []string{cfg.topic})
+	events, err := pipeline.NewConsumer(cfg.kafka, cfg.group, cfg.dlq, []string{cfg.topic})
 	if err != nil {
 		return err
 	}
@@ -88,7 +88,7 @@ func run(ctx context.Context, cfg config) error {
 }
 
 func setup(ctx context.Context, cfg config, es *esbulk.Client) error {
-	client, err := pipeline.NewKafkaClient(cfg.brokers)
+	client, err := pipeline.NewKafkaClient(cfg.kafka)
 	if err != nil {
 		return err
 	}

@@ -52,7 +52,7 @@ func serveNodes(t *testing.T, handlers ...http.HandlerFunc) *cluster {
 		t.Cleanup(s.Close)
 		c.urls = append(c.urls, s.URL)
 	}
-	c.Client = New(strings.Join(c.urls, ", "), 1<<20)
+	c.Client = New(Cluster{Nodes: c.urls}, 1<<20)
 	c.minBackoff, c.maxBackoff = time.Millisecond, 5*time.Millisecond
 	c.probePause, c.probeTimeout = 20*time.Millisecond, 100*time.Millisecond
 	return c
@@ -242,7 +242,7 @@ func TestMissingIndexIsNotBelievedFromLonelyNode(t *testing.T) {
 				t.Cleanup(s.Close)
 				return s.URL
 			}
-			c := New(node(true)+","+node(false), 1<<20)
+			c := New(Cluster{Nodes: []string{node(true), node(false)}}, 1<<20)
 			c.minBackoff = time.Millisecond
 			results, err := write(t, c, op("a", 1))
 			if err != nil || !reflect.DeepEqual(outcomes(results), []Outcome{Indexed}) {

@@ -574,7 +574,7 @@ func (l *ledger) check() {
 		left[partition] = from < ends[topic][partition].Offset
 	}
 	maps.DeleteFunc(left, func(_ int32, any bool) bool { return !any })
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: offsets}))
+	consumer, err := newClient(brokers, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: offsets}))
 	must(t, err)
 	defer consumer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*patience)
@@ -746,8 +746,10 @@ func startAuditor(t *testing.T, tg target, nodes []string) *auditor {
 		defer close(a.done)
 		for ctx.Err() == nil {
 			started := time.Now()
-			out, err := exec.CommandContext(ctx, reconcilerBinary, "-elasticsearch", strings.Join(nodes, ","), "-dsn", databaseURL,
-				"-brokers", strings.Join(brokers, ","), "-index", tg.index, "-group", tg.group, "-topic", tg.topic).CombinedOutput()
+			cmd := exec.CommandContext(ctx, reconcilerBinary, "-elasticsearch", strings.Join(nodes, ","),
+				"-index", tg.index, "-group", tg.group, "-topic", tg.topic)
+			cmd.Env = programEnv(reconcilerBinary)
+			out, err := cmd.CombinedOutput()
 			code := 0
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 				code = exit.ExitCode()
@@ -985,16 +987,14 @@ func compareCopies(t *testing.T, index string) {
 
 func connectorRuns(t *testing.T) {
 	t.Helper()
-	resp, err := web.Get("http://127.0.0.1:" + env("CONNECT_PORT", "8083") + "/connectors?expand=status")
-	must(t, err)
-	defer resp.Body.Close()
+	_, answer := askConnect(t, "/connectors?expand=status")
 	var connectors map[string]struct {
 		Status struct {
 			Connector struct{ State string }
 			Tasks     []struct{ State, Trace string }
 		}
 	}
-	must(t, json.NewDecoder(resp.Body).Decode(&connectors))
+	must(t, json.Unmarshal(answer, &connectors))
 	if len(connectors) != 1 {
 		t.Fatalf("%d connectors", len(connectors))
 	}
@@ -1173,7 +1173,7 @@ func TestClientsLeaveFrozenBroker(t *testing.T) {
 		r, group := &reader{}, fmt.Sprintf("%s-%d", name, i)
 		readers[i] = r
 		deleteGroupAfter(t, group)
-		consumer, err := pipeline.NewConsumer(brokers, group, name+".dlq", []string{name})
+		consumer, err := pipeline.NewConsumer(kafkaAt(brokers...), group, name+".dlq", []string{name})
 		must(t, err)
 		running.Go(func() {
 			defer consumer.Close()
@@ -1282,7 +1282,7 @@ func TestDiskLost(t *testing.T) {
 // whether Kafka took it.
 func acknowledged(t *testing.T, topic string, seeds ...string) bool {
 	t.Helper()
-	client, err := kgo.NewClient(kgo.SeedBrokers(seeds...), kgo.RecordPartitioner(kgo.ManualPartitioner()),
+	client, err := newClient(seeds, kgo.RecordPartitioner(kgo.ManualPartitioner()),
 		// So that it may give up while it does not know what became of the record.
 		kgo.DisableIdempotentWrite(), kgo.RecordDeliveryTimeout(15*time.Second))
 	must(t, err)

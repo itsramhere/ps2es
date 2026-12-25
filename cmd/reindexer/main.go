@@ -70,7 +70,7 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config) (int, error) {
-	client, err := pipeline.NewKafkaClient(cfg.brokers)
+	client, err := pipeline.NewKafkaClient(cfg.kafka)
 	if err != nil {
 		return 0, err
 	}

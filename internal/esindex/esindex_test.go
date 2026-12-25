@@ -38,7 +38,7 @@ func TestMissingFields(t *testing.T) {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"products": %s}`, c.index)
 		}))
-		got, err := MissingFields(t.Context(), esbulk.New(s.URL, 1000), "products", []byte(c.body))
+		got, err := MissingFields(t.Context(), esbulk.New(esbulk.Cluster{Nodes: []string{s.URL}}, 1000), "products", []byte(c.body))
 		s.Close()
 		if err != nil || !reflect.DeepEqual(got, c.missing) {
 			t.Errorf("%s: got %q, %v; want %q", name, got, err, c.missing)
@@ -110,7 +110,7 @@ func fake(t *testing.T, replies map[string][]string) (*esbulk.Client, map[string
 		asked[r.URL.Path]++
 	}))
 	t.Cleanup(s.Close)
-	return esbulk.New(s.URL, 1000), asked
+	return esbulk.New(esbulk.Cluster{Nodes: []string{s.URL}}, 1000), asked
 }
 
 // What is written before a new index has its second copy could be lost with one node.
@@ -173,7 +173,7 @@ func TestFindMemberLeavesLonelyNode(t *testing.T) {
 		t.Cleanup(s.Close)
 		return s
 	}
-	es := esbulk.New(node(503).URL+","+node(200).URL, 1000)
+	es := esbulk.New(esbulk.Cluster{Nodes: []string{node(503).URL, node(200).URL}}, 1000)
 	if err := FindMember(t.Context(), es); err != nil {
 		t.Fatal(err)
 	}

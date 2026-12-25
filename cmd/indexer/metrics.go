@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
 )
 
 // metrics is what the indexer reports to Prometheus. Every series carries the
@@ -68,9 +69,24 @@ func newMetrics(index string, es *esbulk.Client, s *sampler, n *nodeCounter) *me
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "indexer_elasticsearch_nodes_configured",
 			Help: "Elasticsearch nodes that the indexer was given.",
-		}, func() float64 { return float64(len(n.nodes)) }),
+		}, func() float64 { return float64(len(n.Nodes)) }),
+		expiries{},
 	)
 	return m
+}
+
+// expiries reports the certificates that have been seen so far.
+type expiries struct{}
+
+var expiryDesc = prometheus.NewDesc("indexer_certificate_expiry_timestamp_seconds",
+	"When the certificate ends that a server showed last, or the indexer's own.", []string{"server"}, nil)
+
+func (expiries) Describe(descs chan<- *prometheus.Desc) { descs <- expiryDesc }
+
+func (expiries) Collect(metrics chan<- prometheus.Metric) {
+	for server, end := range pipeline.CertificateExpiries() {
+		metrics <- prometheus.MustNewConstMetric(expiryDesc, prometheus.GaugeValue, float64(end.Unix()), server)
+	}
 }
 
 // listenMetrics takes the first free address. Metrics are not worth stopping

@@ -40,8 +40,8 @@ func TestListenMetricsTakesFirstFreePort(t *testing.T) {
 }
 
 func TestServeMetrics(t *testing.T) {
-	es := esbulk.New("http://127.0.0.1:1", 1000)
-	m := newMetrics("products_v2", es, newSampler("http://127.0.0.1:1", "products_v2"), newNodeCounter("http://a:1,http://b:2,http://c:3"))
+	es := esbulk.New(esbulk.Cluster{Nodes: []string{"http://127.0.0.1:1"}}, 1000)
+	m := newMetrics("products_v2", es, newSampler(nodesAt("http://127.0.0.1:1"), "products_v2"), newNodeCounter(nodesAt("http://a:1,http://b:2,http://c:3")))
 	m.superseded.Add(3)
 	listener := listenMetrics([]string{"127.0.0.1:0"})
 	if listener == nil {
@@ -115,7 +115,7 @@ func TestSamplerWaitsForTheVersion(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			url, searched := searches(t, tt.versions...)
-			s := newSampler(url, "products")
+			s := newSampler(nodesAt(url), "products")
 			s.follow(t.Context(), sample{"1", 7, time.Now().Add(-time.Minute)})
 			if n := searched.Load(); n != tt.searches {
 				t.Errorf("%d searches, want %d", n, tt.searches)
@@ -130,7 +130,7 @@ func TestSamplerWaitsForTheVersion(t *testing.T) {
 func TestSamplerIsLimited(t *testing.T) {
 	t.Parallel()
 	url, _ := searches(t, 7)
-	s := newSampler(url, "products")
+	s := newSampler(nodesAt(url), "products")
 	go s.run(t.Context())
 	for end := time.Now().Add(2500 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		s.offer(sample{"1", 7, time.Now()})
@@ -148,7 +148,7 @@ func TestSamplerNeverBlocks(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer hang.Close()
-	s := newSampler(hang.URL, "products")
+	s := newSampler(nodesAt(hang.URL), "products")
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan struct{})
 	go func() {
@@ -181,7 +181,7 @@ func TestMeasuringLeavesFailedNode(t *testing.T) {
 	t.Parallel()
 	bad, asked := searches(t, -1)
 	good, _ := searches(t, 7)
-	s := newSampler(bad+","+good, "products")
+	s := newSampler(nodesAt(bad+","+good), "products")
 	for range 2 {
 		s.follow(t.Context(), sample{"1", 7, time.Now()})
 	}
@@ -195,7 +195,7 @@ func TestMeasuringLeavesOutdatedNode(t *testing.T) {
 	t.Parallel()
 	outdated, _ := searches(t, 6)
 	good, _ := searches(t, 7)
-	s := newSampler(outdated+","+good, "products")
+	s := newSampler(nodesAt(outdated+","+good), "products")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*nodePatience)
 	defer cancel()
 	s.follow(ctx, sample{"1", 7, time.Now()})
@@ -221,7 +221,7 @@ func TestNodeCounter(t *testing.T) {
 		gone + "," + cutOff + "," + member: 2,
 		gone + "," + cutOff:                0, // there may be more, but nobody can say so
 	} {
-		n := newNodeCounter(urls)
+		n := newNodeCounter(nodesAt(urls))
 		if !math.IsNaN(n.count()) {
 			t.Errorf("%v before the first look", n.count())
 		}
@@ -233,3 +233,5 @@ func TestNodeCounter(t *testing.T) {
 		}
 	}
 }
+
+func nodesAt(urls string) esbulk.Cluster { return esbulk.Cluster{Nodes: strings.Split(urls, ",")} }

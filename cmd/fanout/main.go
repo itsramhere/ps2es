@@ -75,7 +75,7 @@ func run(ctx context.Context, cfg config) error {
 	if err := checkTopics(ctx, cfg, append(topics, pipeline.DeadLetterTopic)); err != nil {
 		return err
 	}
-	events, err := pipeline.NewConsumer(cfg.brokers, pipeline.FanoutGroup, pipeline.DeadLetterTopic, topics,
+	events, err := pipeline.NewConsumer(cfg.kafka, pipeline.FanoutGroup, pipeline.DeadLetterTopic, topics,
 		kgo.RebalanceTimeout(rebalanceTimeout))
 	if err != nil {
 		return err
@@ -95,7 +95,7 @@ func run(ctx context.Context, cfg config) error {
 }
 
 func checkTopics(ctx context.Context, cfg config, topics []string) error {
-	client, err := pipeline.NewKafkaClient(cfg.brokers)
+	client, err := pipeline.NewKafkaClient(cfg.kafka)
 	if err != nil {
 		return err
 	}

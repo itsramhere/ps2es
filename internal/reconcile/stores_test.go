@@ -26,7 +26,7 @@ func TestPointInTimeSoonEnds(t *testing.T) {
 		}
 	}))
 	defer es.Close()
-	r := &reconciler{cfg: Config{Index: "i", PageSize: 1}, es: esbulk.New(es.URL, 1<<20)}
+	r := &reconciler{cfg: Config{Index: "i", PageSize: 1}, es: esbulk.New(esbulk.Cluster{Nodes: []string{es.URL}}, 1<<20)}
 	if err := r.eachPageOfLiveIDs(t.Context(), func([]string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}

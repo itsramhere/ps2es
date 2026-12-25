@@ -11,8 +11,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -224,13 +222,10 @@ type crashPoint struct {
 }
 
 func newCrashPoint(t *testing.T) *crashPoint {
-	u, err := url.Parse(elasticsearchNodes[0])
-	must(t, err)
-	proxy := httputil.NewSingleHostReverseProxy(u)
 	c := &crashPoint{arm: make(chan bool, 1), held: make(chan string, 1), release: make(chan struct{})}
-	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c.Server = inFrontOfElasticsearch(t, func(w http.ResponseWriter, r *http.Request, node http.Handler) {
 		if !strings.HasSuffix(r.URL.Path, "/_bulk") {
-			proxy.ServeHTTP(w, r)
+			node.ServeHTTP(w, r)
 			return
 		}
 		select {
@@ -239,19 +234,18 @@ func newCrashPoint(t *testing.T) *crashPoint {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			if applied {
-				proxy.ServeHTTP(httptest.NewRecorder(), r)
+				node.ServeHTTP(httptest.NewRecorder(), r)
 			}
 			c.held <- string(body)
 			select {
 			case <-c.release:
-				proxy.ServeHTTP(w, r)
+				node.ServeHTTP(w, r)
 			case <-r.Context().Done():
 			}
 		default:
-			proxy.ServeHTTP(w, r)
+			node.ServeHTTP(w, r)
 		}
-	}))
-	t.Cleanup(c.Close)
+	})
 	return c
 }
 

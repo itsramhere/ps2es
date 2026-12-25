@@ -1,4 +1,4 @@
-//go:build faults || cluster
+//go:build faults || cluster || apps
 
 // What the tests that take parts of the stack away have in common.
 

@@ -36,8 +36,8 @@ type Consumer struct {
 
 // NewConsumer does not connect yet. The caller must have used the same connection
 // settings just before.
-func NewConsumer(brokers []string, group, dlq string, topics []string, options ...kgo.Opt) (*Consumer, error) {
-	client, err := NewKafkaClient(brokers, append([]kgo.Opt{
+func NewConsumer(cluster Kafka, group, dlq string, topics []string, options ...kgo.Opt) (*Consumer, error) {
+	client, err := NewKafkaClient(cluster, append([]kgo.Opt{
 		kgo.ConsumeTopics(topics...),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),

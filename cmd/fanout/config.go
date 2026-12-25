@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
 
 	"elastic-proj/internal/pipeline"
 )
 
 type config struct {
 	dsn       string
-	brokers   []string
+	kafka     pipeline.Kafka
 	rate      float64 // products per second, 0 = unlimited
 	batchRows int
 	slot      string
@@ -42,7 +41,10 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	if c.dsn == "" {
 		c.dsn = env("DATABASE_URL", pipeline.DatabaseURL)
 	}
-	c.brokers = strings.Split(brokers, ",")
+	var err error
+	if c.kafka, err = pipeline.KafkaFrom(brokers, getenv); err != nil {
+		return config{}, err
+	}
 	return c, c.validate()
 }
 

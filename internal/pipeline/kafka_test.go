@@ -17,7 +17,7 @@ import (
 // With one broker there is no other one to turn to.
 func TestOnlyClusterClientsLeaveBrokers(t *testing.T) {
 	for _, brokers := range [][]string{{"a:1"}, {"a:1", "b:1", "c:1"}} {
-		client, err := NewKafkaClient(brokers)
+		client, err := NewKafkaClient(Kafka{Brokers: brokers})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,7 +29,7 @@ func TestOnlyClusterClientsLeaveBrokers(t *testing.T) {
 }
 
 func TestDeadLettersNeedAllCopies(t *testing.T) {
-	consumer, err := NewConsumer([]string{"a:1", "b:1", "c:1"}, "group", "dlq", []string{"topic"})
+	consumer, err := NewConsumer(Kafka{Brokers: []string{"a:1", "b:1", "c:1"}}, "group", "dlq", []string{"topic"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func listen(t *testing.T, handle func(net.Conn)) string {
 
 func TestSilentBrokerIsGivenUpSoon(t *testing.T) {
 	address := listen(t, func(net.Conn) {})
-	conn, err := dialBroker(t.Context(), "tcp", address)
+	conn, err := brokerDialer(nil)(t.Context(), "tcp", address)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestSlowAnswersAreNotCutOff(t *testing.T) {
 		time.Sleep(brokerPatience + time.Second)
 		conn.Write([]byte("b"))
 	})
-	conn, err := dialBroker(t.Context(), "tcp", address)
+	conn, err := brokerDialer(nil)(t.Context(), "tcp", address)
 	if err != nil {
 		t.Fatal(err)
 	}

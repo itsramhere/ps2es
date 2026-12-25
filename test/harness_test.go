@@ -1,10 +1,12 @@
-//go:build integration || faults || cluster || bench
+//go:build integration || faults || cluster || bench || apps || restore || upgrade
 
 package test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,9 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,6 +37,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"elastic-proj/internal/esbulk"
 	"elastic-proj/internal/pipeline"
 )
 
@@ -40,7 +46,30 @@ const patience = 60 * time.Second
 // web sends every HTTP request of the tests. A request without a limit can wait for a
 // quarter of an hour, and the test passes in the end. Elasticsearch itself may wait for a
 // minute. TestRequestsHaveLimit keeps other clients out.
-var web = http.Client{Timeout: 90 * time.Second}
+var web = http.Client{Timeout: 90 * time.Second, Transport: login{}}
+
+// login adds the login to requests that go to Elasticsearch, unless they name one themselves.
+type login struct{}
+
+func (login) RoundTrip(req *http.Request) (*http.Response, error) {
+	cluster := elasticsearch()
+	if _, own := req.Header["Authorization"]; !own && cluster.User != "" && req.URL.Scheme == "https" {
+		req = req.Clone(req.Context())
+		req.SetBasicAuth(cluster.User, cluster.Password)
+	}
+	return transport().RoundTrip(req)
+}
+
+var (
+	elasticsearch = sync.OnceValue(func() esbulk.Cluster {
+		cluster, err := pipeline.ElasticsearchFrom(elasticsearchURL, os.Getenv)
+		if err != nil {
+			panic(err)
+		}
+		return cluster
+	})
+	transport = sync.OnceValue(func() *http.Transport { return elasticsearch().Transport() })
+)
 
 var (
 	// Of every node, separated by commas, as the programs take it.
@@ -82,13 +111,17 @@ func TestMain(m *testing.M) {
 			return 1
 		}
 		defer db.Close()
-		if kafka, err = pipeline.NewKafkaClient(brokers, kgo.RecordPartitioner(kgo.ManualPartitioner())); err != nil {
+		if kafka, err = pipeline.NewKafkaClient(kafkaAt(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner())); err != nil {
 			log.Print(err)
 			return 1
 		}
 		defer kafka.Close()
 		admin = kadm.NewClient(kafka)
 		if err := checkNodes(); err != nil {
+			log.Print(err)
+			return 1
+		}
+		if err := allowTestTopics(); err != nil {
 			log.Print(err)
 			return 1
 		}
@@ -102,6 +135,34 @@ func TestMain(m *testing.M) {
 		}
 		return m.Run()
 	}())
+}
+
+// allowTestTopics gives the programs the same rights to the topics of the tests as they have
+// to the real ones. "make up SECURE=1" takes them back.
+func allowTestTopics() error {
+	if secrets == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	for program, operations := range map[string][]kadm.ACLOperation{
+		"indexer":    {kadm.OpRead, kadm.OpWrite},
+		"reconciler": {kadm.OpDescribe},
+		"reindexer":  {kadm.OpRead},
+	} {
+		rules := kadm.NewACLs().Allow("User:" + program).AllowHosts("*").Topics("cdc_it_").
+			ResourcePatternType(kadm.ACLPatternPrefixed).Operations(operations...)
+		results, err := admin.CreateACLs(ctx, rules)
+		if err != nil {
+			return err
+		}
+		for _, r := range results {
+			if r.Err != nil {
+				return r.Err
+			}
+		}
+	}
+	return nil
 }
 
 // checkNodes makes sure that tests which take nodes away have the right stack.
@@ -156,6 +217,22 @@ func compose(t *testing.T, args ...string) string {
 		t.Fatalf("docker compose %v: %v\n%s", args, err, stderr.String())
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// command runs something of the operator's.
+func command(t *testing.T, name string, args ...string) (output string, err error) {
+	t.Helper()
+	return commandWithin(t, 5*time.Minute, name, args...)
+}
+
+func commandWithin(t *testing.T, limit time.Duration, name string, args ...string) (output string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), limit)
+	defer cancel()
+	started := time.Now()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	t.Logf("%s %v took %s: %v\n%s", name, args, time.Since(started).Round(time.Second), err, out)
+	return string(out), err
 }
 
 // eventually polls until check returns nil, and fails the test with its last
@@ -215,6 +292,45 @@ func newTarget(t *testing.T, topic string) target {
 	t.Cleanup(func() { deleteIndex(t, index) })
 	deleteGroupAfter(t, tg.group)
 	return tg
+}
+
+// inFrontOfElasticsearch starts a proxy that hands every request to handle, which passes it
+// on or not. Programs trust and log in to it as to a node.
+func inFrontOfElasticsearch(t *testing.T, handle func(w http.ResponseWriter, r *http.Request, node http.Handler)) *httptest.Server {
+	t.Helper()
+	u, err := url.Parse(elasticsearchNodes[0])
+	must(t, err)
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	proxy.Transport = transport()
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handle(w, r, proxy) }))
+	if secrets == "" {
+		s.Start()
+	} else {
+		own, err := tls.LoadX509KeyPair(secrets+"/elasticsearch/tls.crt", secrets+"/elasticsearch/tls.key")
+		must(t, err)
+		s.TLS = &tls.Config{Certificates: []tls.Certificate{own}}
+		s.StartTLS()
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+// askConnect asks Kafka Connect, which only its own container reaches in the secure stack.
+func askConnect(t *testing.T, path string) (status int, body []byte) {
+	t.Helper()
+	if secrets != "" {
+		out := compose(t, "exec", "-T", "connect", "curl", "-sS", "-w", `\n%{http_code}`, "http://127.0.0.1:8083"+path)
+		end := strings.LastIndexByte(out, '\n')
+		status, err := strconv.Atoi(out[end+1:])
+		must(t, err)
+		return status, []byte(out[:end])
+	}
+	resp, err := web.Get("http://127.0.0.1:" + env("CONNECT_PORT", "8083") + path)
+	must(t, err)
+	defer resp.Body.Close()
+	body, err = io.ReadAll(resp.Body)
+	must(t, err)
+	return resp.StatusCode, body
 }
 
 func deleteIndex(t *testing.T, index string) {
@@ -292,15 +408,19 @@ func productRow(id int64, name string) map[string]any {
 	}
 }
 
-// readAll returns every record now in the topic.
+// readAll returns every record now in the topic, which must not be a compacted one.
 func readAll(t *testing.T, topic string) []*kgo.Record {
 	t.Helper()
 	ends, err := admin.ListEndOffsets(t.Context(), topic)
 	must(t, err)
 	must(t, ends.Error())
+	starts, err := admin.ListStartOffsets(t.Context(), topic)
+	must(t, err)
+	must(t, starts.Error())
 	want := 0
 	ends.Each(func(o kadm.ListedOffset) { want += int(o.Offset) })
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumeTopics(topic),
+	starts.Each(func(o kadm.ListedOffset) { want -= int(o.Offset) }) // old dead letters expire
+	consumer, err := newClient(brokers, kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
 	must(t, err)
 	defer consumer.Close()
@@ -402,11 +522,22 @@ func (tg target) flags() []string {
 	}
 }
 
+// programEnv makes a program find the stack and log in under its own name. The load generator
+// stands for the application that owns the tables.
+func programEnv(binary string) []string {
+	name := filepath.Base(binary)
+	if name == "loadgen" {
+		name = "admin"
+	}
+	return slices.Concat(os.Environ(), []string{"DATABASE_URL=" + databaseURL, "KAFKA_BROKERS=" + strings.Join(brokers, ","),
+		"ELASTICSEARCH_URL=" + elasticsearchURL}, access(name))
+}
+
 func launch(t *testing.T, binary string, args ...string) *process {
 	t.Helper()
 	p := &process{t: t, name: filepath.Base(binary), done: make(chan struct{})}
 	p.cmd = exec.Command(binary, args...)
-	p.cmd.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "KAFKA_BROKERS="+strings.Join(brokers, ","))
+	p.cmd.Env = programEnv(binary)
 	p.cmd.Stdout, p.cmd.Stderr = &p.output, &p.output
 	must(t, p.cmd.Start())
 	go func() {
@@ -570,8 +701,7 @@ func reconcile(t *testing.T, tg target, flags ...string) verdict {
 	defer cancel()
 	args := append([]string{"-index", tg.index, "-group", tg.group, "-topic", tg.topic}, flags...)
 	cmd := exec.CommandContext(ctx, reconcilerBinary, args...)
-	cmd.Env = append(os.Environ(), "DATABASE_URL="+databaseURL, "KAFKA_BROKERS="+strings.Join(brokers, ","),
-		"ELASTICSEARCH_URL="+elasticsearchURL)
+	cmd.Env = programEnv(reconcilerBinary)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	start := time.Now()
@@ -790,6 +920,75 @@ func compareWithPostgres(t *testing.T, alias string) error {
 		return fmt.Errorf("%d differences, first: %s", len(problems), strings.Join(problems[:min(3, len(problems))], "\n"))
 	}
 	return nil
+}
+
+// maintained is the index that the containers write to, which a restore replaces.
+func maintained(t *testing.T) target {
+	t.Helper()
+	settings, err := os.ReadFile("../deploy/.env")
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	index := pipeline.Index
+	if m := regexp.MustCompile(`(?m)^INDEXER_INDEX=(\S+)$`).FindSubmatch(settings); m != nil {
+		index = string(m[1])
+	}
+	return target{topic: topic, index: index, alias: pipeline.Alias, group: pipeline.Group(index)}
+}
+
+// fingerprint is the same only if every column of every row is.
+func fingerprint(t *testing.T) (sum string) {
+	t.Helper()
+	must(t, db.QueryRow(t.Context(), `SELECT concat_ws(' ',
+		(SELECT count(*) || ':' || md5(string_agg(p::text, '|' ORDER BY id)) FROM products p),
+		(SELECT count(*) || ':' || md5(string_agg(c::text, '|' ORDER BY code)) FROM categories c),
+		(SELECT count(*) || ':' || md5(string_agg(b::text, '|' ORDER BY code)) FROM brands b))`).Scan(&sum))
+	return sum
+}
+
+func mustMake(t *testing.T, args ...string) {
+	t.Helper()
+	// Replacing every node of the cluster takes about 8 minutes.
+	if _, err := commandWithin(t, 20*time.Minute, "make", append([]string{"-C", ".."}, args...)...); err != nil {
+		t.Fatalf("make %v: %v", args, err)
+	}
+}
+
+var stepLine = regexp.MustCompile(`^step (\d)/`)
+
+// makeUntil runs a target of restore.sh and kills it some time after it has begun the step, 0 for
+// never.
+func makeUntil(t *testing.T, step int, args ...string) (finished bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "make", append([]string{"-C", ".."}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	r, w := io.Pipe()
+	cmd.Stdout, cmd.Stderr = w, w
+	must(t, cmd.Start())
+	kill := func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	defer kill()
+	var log strings.Builder
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		for lines := bufio.NewScanner(r); lines.Scan(); {
+			fmt.Fprintln(&log, lines.Text())
+			if m := stepLine.FindStringSubmatch(lines.Text()); m != nil && m[1] == strconv.Itoa(step) {
+				time.AfterFunc(time.Duration(rand.N(3000))*time.Millisecond, kill)
+			}
+		}
+	}()
+	err := cmd.Wait()
+	w.Close()
+	<-read
+	t.Logf("%v, to be killed in step %d: %v", args, step, err)
+	killed := cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled()
+	if err != nil && !killed {
+		t.Fatalf("%v: %v\n%s", args, err, log.String())
+	}
+	return err == nil
 }
 
 // category is a category that only one test uses, with its products.

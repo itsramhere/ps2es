@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os/exec"
 	"reflect"
@@ -29,8 +28,6 @@ const (
 	hint        = "make recover"
 )
 
-var connectorURL = "http://127.0.0.1:" + env("CONNECT_PORT", "8083") + "/connectors/products-connector"
-
 // cdc is what an interrupted recovery leaves behind.
 type cdc struct {
 	slot      string // its wal_status, or "missing"
@@ -45,16 +42,12 @@ func cdcState(t *testing.T) cdc {
 		t.Helper()
 		// For some milliseconds after a connector stops or starts, Connect refuses to answer.
 		eventually(t, "Connect answers "+path, func() error {
-			resp, err := web.Get(connectorURL + path)
-			must(t, err)
-			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
-			must(t, err)
+			status, body := askConnect(t, "/connectors/products-connector"+path)
 			if bytes.Contains(body, []byte("a rebalance is expected")) {
-				return fmt.Errorf("%s: %s", resp.Status, body)
+				return fmt.Errorf("%d: %s", status, body)
 			}
-			if resp.StatusCode != http.StatusOK {
-				t.Fatalf("%s: %s %s", path, resp.Status, body)
+			if status != http.StatusOK {
+				t.Fatalf("%s: %d %s", path, status, body)
 			}
 			return json.Unmarshal(body, answer)
 		})
@@ -75,17 +68,6 @@ func slotStatus(t *testing.T) (status string) {
 	must(t, db.QueryRow(t.Context(), `
 		SELECT coalesce(max(wal_status), 'missing') FROM pg_replication_slots WHERE slot_name = 'debezium_products'`).Scan(&status))
 	return status
-}
-
-// command runs something of the operator's.
-func command(t *testing.T, name string, args ...string) (output string, err error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
-	defer cancel()
-	started := time.Now()
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	t.Logf("%s %v took %s: %v\n%s", name, args, time.Since(started).Round(time.Second), err, out)
-	return string(out), err
 }
 
 // recoverIndex runs "make recover". Rows of a load can change too often to judge. That

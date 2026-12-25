@@ -100,7 +100,7 @@ func waitEvents(t *testing.T, from kadm.ListedOffsets, ids ...int64) {
 // waitKeys waits until the topics hold an event with each key after from.
 func waitKeys(t *testing.T, from kadm.ListedOffsets, keys ...string) {
 	t.Helper()
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(from.KOffsets()))
+	consumer, err := newClient(brokers, kgo.ConsumePartitions(from.KOffsets()))
 	must(t, err)
 	defer consumer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), patience)

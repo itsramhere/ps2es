@@ -67,7 +67,7 @@ func run(ctx context.Context, cfg config) (reconcile.Report, error) {
 		return reconcile.Report{}, fmt.Errorf("connect to Postgres: %w", err)
 	}
 	defer db.Close(context.WithoutCancel(ctx))
-	client, err := pipeline.NewKafkaClient(cfg.brokers)
+	client, err := pipeline.NewKafkaClient(cfg.kafka)
 	if err != nil {
 		return reconcile.Report{}, err
 	}

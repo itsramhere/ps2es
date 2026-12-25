@@ -8,9 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -111,18 +108,14 @@ func TestDelayStartsAtCommit(t *testing.T) {
 // An indexer in trouble must not wait for its own measurements.
 func TestHangingSearchDoesNotDelayIndexing(t *testing.T) {
 	t.Parallel()
-	u, err := url.Parse(elasticsearchNodes[0])
-	must(t, err)
-	proxy := httputil.NewSingleHostReverseProxy(u)
-	es := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	es := inFrontOfElasticsearch(t, func(w http.ResponseWriter, r *http.Request, node http.Handler) {
 		if strings.HasSuffix(r.URL.Path, "/_search") {
 			io.Copy(io.Discard, r.Body) // the server notices a lost client only then
 			<-r.Context().Done()
 			return
 		}
-		proxy.ServeHTTP(w, r)
-	}))
-	t.Cleanup(es.Close)
+		node.ServeHTTP(w, r)
+	})
 
 	tg := newTarget(t, newTopic(t, 1, nil))
 	p := start(t, tg, "-elasticsearch", es.URL, "-metrics", "127.0.0.1:0")

@@ -35,6 +35,9 @@ func ConnectPostgres(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("dsn: %w", err)
 	}
 	config.MaxConns = 1
+	if config.ConnConfig.TLSConfig != nil && config.ConnConfig.TLSConfig.VerifyConnection == nil {
+		noteExpiry(config.ConnConfig.TLSConfig)
+	}
 	config.ConnConfig.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
 	db, err := pgxpool.NewWithConfig(ctx, config)
 	if err == nil {

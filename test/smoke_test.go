@@ -45,7 +45,7 @@ func TestChangesReachKafka(t *testing.T) {
 	defer db.Close(context.Background())
 
 	// Note where the topics end now, so that only new events are read.
-	admin, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	admin, err := newClient(brokers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestChangesReachKafka(t *testing.T) {
 	if n := len(ends[topic]); n < 2 {
 		t.Fatalf("topic has %d partitions, want several", n)
 	}
-	consumer, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(ends.KOffsets()))
+	consumer, err := newClient(brokers, kgo.ConsumePartitions(ends.KOffsets()))
 	if err != nil {
 		t.Fatal(err)
 	}

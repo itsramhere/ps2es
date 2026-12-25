@@ -51,7 +51,7 @@ func TestBrokerThatHangsUpIsRetryable(t *testing.T) {
 		}
 	}()
 
-	consumer, err := NewConsumer([]string{broker.Addr().String()}, "group", "dlq", []string{"topic"})
+	consumer, err := NewConsumer(Kafka{Brokers: []string{broker.Addr().String()}}, "group", "dlq", []string{"topic"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,8 +34,8 @@ func TestParseConfig(t *testing.T) {
 	if c, err = parseConfig([]string{"switch", "-index", "i", "-elasticsearch", "http://flag:9"}, env, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if c.dsn != "postgres://env" || !reflect.DeepEqual(c.brokers, []string{"a:1", "b:2"}) || c.elasticsearch != "http://flag:9" {
-		t.Errorf("dsn %q brokers %q elasticsearch %q, want the environment, then the flag, to win", c.dsn, c.brokers, c.elasticsearch)
+	if c.dsn != "postgres://env" || !reflect.DeepEqual(c.kafka.Brokers, []string{"a:1", "b:2"}) || !reflect.DeepEqual(c.elasticsearch.Nodes, []string{"http://flag:9"}) {
+		t.Errorf("dsn %q brokers %q elasticsearch %q, want the environment, then the flag, to win", c.dsn, c.kafka.Brokers, c.elasticsearch.Nodes)
 	}
 	if c.force {
 		t.Error("force is on by default")

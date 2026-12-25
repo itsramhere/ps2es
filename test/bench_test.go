@@ -168,8 +168,7 @@ func fillTopics(t *testing.T, partitions []int32, events, vocabulary int) filled
 	})
 	generator.interrupt()
 
-	producer, err := kgo.NewClient(kgo.SeedBrokers(brokers...),
-		// As the producer of Kafka Connect does it.
+	producer, err := newClient(brokers, // As the producer of Kafka Connect does it.
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
 		kgo.ProducerBatchCompression(kgo.NoCompression()),
 		kgo.ProducerBatchMaxBytes(16<<10))
@@ -534,7 +533,7 @@ func consumeFrom(t *testing.T, offsets map[int32]int64) *kgo.Client {
 	for partition, o := range offsets {
 		from[partition] = kgo.NewOffset().At(o)
 	}
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: from}))
+	client, err := newClient(brokers, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: from}))
 	must(t, err)
 	return client
 }

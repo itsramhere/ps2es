@@ -19,7 +19,7 @@ func TestParseConfig(t *testing.T) {
 	if c, err = parseConfig([]string{"-brokers", "flag:9", "-rate", "0"}, env, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if c.dsn != "postgres://env" || !reflect.DeepEqual(c.brokers, []string{"flag:9"}) || c.rate != 0 {
+	if c.dsn != "postgres://env" || !reflect.DeepEqual(c.kafka.Brokers, []string{"flag:9"}) || c.rate != 0 {
 		t.Errorf("got %+v, want the environment, then the flag, to win", c)
 	}
 

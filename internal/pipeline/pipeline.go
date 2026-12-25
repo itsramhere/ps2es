@@ -7,12 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
-
-	"elastic-proj/internal/esbulk"
 )
 
 // Defaults for the local stack.
@@ -44,20 +41,6 @@ func Env(getenv func(string) string) func(name, fallback string) string {
 		}
 		return fallback
 	}
-}
-
-// CheckElasticsearchURLs refuses a list that holds a URL no request could use.
-func CheckElasticsearchURLs(urls string) error {
-	for _, raw := range esbulk.Nodes(urls) {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return fmt.Errorf("elasticsearch: %w", err)
-		}
-		if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("elasticsearch: %q is not an http or https URL", raw)
-		}
-	}
-	return nil
 }
 
 // CheckTopics fails if a topic is missing. The broker does not create topics,

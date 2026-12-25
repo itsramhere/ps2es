@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"elastic-proj/internal/esbulk"
 )
 
 const (
@@ -38,7 +40,7 @@ type sampler struct {
 	lastTaken time.Time // used by offer only
 }
 
-func newSampler(elasticsearch, index string) *sampler {
+func newSampler(elasticsearch esbulk.Cluster, index string) *sampler {
 	return &sampler{
 		asker: newAsker(elasticsearch, searchTimeout),
 		path:  "/" + index + "/_search?filter_path=hits.hits._version",

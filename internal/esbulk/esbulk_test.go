@@ -43,7 +43,7 @@ func serve(t *testing.T, replies ...reply) (*Client, *server) {
 		io.WriteString(w, next.body)
 	}))
 	t.Cleanup(s.Close)
-	c := New(s.URL, 1<<20)
+	c := New(Cluster{Nodes: []string{s.URL}}, 1<<20)
 	c.minBackoff, c.maxBackoff = time.Millisecond, 5*time.Millisecond
 	return c, s
 }
@@ -201,7 +201,7 @@ func TestMissingIndexIsCheckedFirst(t *testing.T) {
 				}
 			}))
 			defer s.Close()
-			c := New(s.URL, 1<<20)
+			c := New(Cluster{Nodes: []string{s.URL}}, 1<<20)
 			c.minBackoff = time.Millisecond
 			results, err := write(t, c, op("a", 1), op("b", 2))
 			if exists && (err != nil || !reflect.DeepEqual(outcomes(results), []Outcome{Indexed, Indexed}) || writes != 2) {
@@ -240,7 +240,7 @@ func TestWriteRetriesNetworkErrors(t *testing.T) {
 		}
 	}))
 	defer s.Close()
-	c := New(s.URL, 1<<20)
+	c := New(Cluster{Nodes: []string{s.URL}}, 1<<20)
 	c.minBackoff = time.Millisecond
 	results, err := write(t, c, op("a", 1))
 	if err != nil {
@@ -293,7 +293,7 @@ func TestWriteBoundsRequestsByBytes(t *testing.T) {
 	}
 	ops[7].Source = []byte(`"` + strings.Repeat("x", 5000) + `"`) // larger than the limit by itself
 	ops[13].ID = "stale"
-	results, err := write(t, New(s.URL, 1000), ops...)
+	results, err := write(t, New(Cluster{Nodes: []string{s.URL}}, 1000), ops...)
 	if err != nil {
 		t.Fatal(err)
 	}

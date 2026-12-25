@@ -4,6 +4,7 @@ package esbulk
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -32,6 +32,7 @@ var errSilent = errors.New("the node does not answer")
 
 // Client talks to one Elasticsearch cluster, through one node at a time.
 type Client struct {
+	cluster  Cluster
 	nodes    []string
 	node     atomic.Int64 // index of the one that answered last
 	maxBytes int
@@ -48,27 +49,19 @@ type Client struct {
 // the client was created. It may be called at any time.
 func (c *Client) Retries() int64 { return c.retries.Load() }
 
-// Nodes splits a comma-separated list of the URLs of a cluster's nodes.
-func Nodes(urls string) []string {
-	nodes := strings.Split(urls, ",")
-	for i, node := range nodes {
-		nodes[i] = strings.TrimRight(strings.TrimSpace(node), "/")
-	}
-	return nodes
-}
-
-// New returns a client for the cluster whose nodes are at urls, separated by commas. A
-// bulk request holds at most maxBytes, unless a single document is larger than that.
-func New(urls string, maxBytes int) *Client {
+// New returns a client for the cluster. A bulk request holds at most maxBytes, unless a
+// single document is larger than that.
+func New(cluster Cluster, maxBytes int) *Client {
 	// Following a redirect could turn a write into a GET.
 	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	// A connection that was open before a node froze would say nothing about new ones.
-	fresh := http.DefaultTransport.(*http.Transport).Clone()
+	fresh := cluster.Transport()
 	fresh.DisableKeepAlives = true
 	return &Client{
-		nodes:        Nodes(urls),
+		cluster:      cluster,
+		nodes:        cluster.Nodes,
 		maxBytes:     maxBytes,
-		http:         http.Client{Timeout: requestTimeout, CheckRedirect: stay},
+		http:         http.Client{Transport: cluster.Transport(), Timeout: requestTimeout, CheckRedirect: stay},
 		probe:        http.Client{Transport: fresh, CheckRedirect: stay},
 		minBackoff:   100 * time.Millisecond,
 		maxBackoff:   10 * time.Second,
@@ -268,7 +261,8 @@ func (c *Client) exists(ctx context.Context, node *int64, index string) (bool, e
 
 // Do sends one request and returns the response, whatever its status, except
 // that it retries network errors, overload and server errors until ctx ends,
-// each time on the next node. Every request must therefore be safe to repeat.
+// each time on the next node. Every request must therefore be safe to repeat. A node whose
+// certificate is not to be trusted is an error at once.
 func (c *Client) Do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
 	node := c.node.Load()
 	return c.do(ctx, &node, method, path, body)
@@ -285,6 +279,9 @@ func (c *Client) do(ctx context.Context, node *int64, method, path string, body 
 		if err == nil && !retryable(status) {
 			c.node.Store(*node)
 			return status, response, nil
+		}
+		if _, untrusted := errors.AsType[*tls.CertificateVerificationError](err); untrusted {
+			return 0, nil, fmt.Errorf("elasticsearch: %w", err)
 		}
 		if err == nil {
 			err = fmt.Errorf("status %d: %s", status, Snippet(response))
@@ -317,11 +314,10 @@ func (c *Client) send(ctx context.Context, node, method, path string, body []byt
 }
 
 func (c *Client) exchange(ctx context.Context, node, method, path string, body []byte) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, node+path, bytes.NewReader(body))
+	req, err := c.cluster.Request(ctx, method, node+path, body)
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -356,7 +352,7 @@ func (c *Client) watch(ctx context.Context, node string, abandon context.CancelC
 func (c *Client) answers(ctx context.Context, node string) bool {
 	ctx, cancel := context.WithTimeout(ctx, c.probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, node+"/", nil)
+	req, err := c.cluster.Request(ctx, http.MethodGet, node+"/", nil)
 	if err != nil {
 		return false
 	}

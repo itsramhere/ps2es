@@ -32,7 +32,7 @@ func TestEnsureIndexWaitsForClusterState(t *testing.T) {
 		}
 	}))
 	defer s.Close()
-	if err := ensureIndex(t.Context(), esbulk.New(s.URL, 1000), "products", "read", "group", true); err != nil {
+	if err := ensureIndex(t.Context(), esbulk.New(esbulk.Cluster{Nodes: []string{s.URL}}, 1000), "products", "read", "group", true); err != nil {
 		t.Error(err)
 	}
 }

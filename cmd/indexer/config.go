@@ -9,13 +9,14 @@ import (
 	"strconv"
 	"strings"
 
+	"elastic-proj/internal/esbulk"
 	"elastic-proj/internal/pipeline"
 )
 
 type config struct {
 	dsn           string
-	brokers       []string
-	elasticsearch string
+	kafka         pipeline.Kafka
+	elasticsearch esbulk.Cluster
 	topic         string
 	dlq           string
 	index         string
@@ -36,13 +37,13 @@ const defaultMetrics = "127.0.0.1:9101-9104"
 func parseConfig(args []string, getenv func(string) string, out io.Writer) (config, error) {
 	env := pipeline.Env(getenv)
 	var c config
-	var brokers, metrics string
+	var brokers, elasticsearch, metrics string
 	fs := flag.NewFlagSet("indexer", flag.ContinueOnError)
 	fs.SetOutput(out)
 	// The default is not shown, because the environment's may hold a password.
 	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL, of the primary (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
-	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
+	fs.StringVar(&elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic to read")
 	fs.StringVar(&c.dlq, "dlq", "", "dead-letter topic (default <topic>.dlq)")
 	fs.StringVar(&c.index, "index", pipeline.Index, "index to write, created if absent")
@@ -60,8 +61,13 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	if c.dsn == "" {
 		c.dsn = env("DATABASE_URL", pipeline.DatabaseURL)
 	}
-	c.brokers = strings.Split(brokers, ",")
 	var err error
+	if c.kafka, err = pipeline.KafkaFrom(brokers, getenv); err != nil {
+		return config{}, err
+	}
+	if c.elasticsearch, err = pipeline.ElasticsearchFrom(elasticsearch, getenv); err != nil {
+		return config{}, err
+	}
 	if c.metrics, err = metricsAddresses(metrics); err != nil {
 		return config{}, err
 	}
@@ -83,7 +89,7 @@ func (c config) validate() error {
 	case c.batchRecords < 1 || c.batchBytes < 1:
 		return errors.New("batch-records and batch-bytes must be positive")
 	}
-	return pipeline.CheckElasticsearchURLs(c.elasticsearch)
+	return nil
 }
 
 // metricsAddresses expands host:port or host:first-last.

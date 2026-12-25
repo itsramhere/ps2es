@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,13 +17,13 @@ const nodesInterval = 5 * time.Second
 // asker sends the requests that measure. It has its own connections, so nothing that
 // happens to it holds up indexing. It must not be used concurrently.
 type asker struct {
-	nodes []string
-	node  int // moves on at least after every failure
-	http  http.Client
+	esbulk.Cluster
+	node int // moves on at least after every failure
+	http http.Client
 }
 
-func newAsker(urls string, timeout time.Duration) asker {
-	return asker{nodes: esbulk.Nodes(urls), http: http.Client{Timeout: timeout}}
+func newAsker(cluster esbulk.Cluster, timeout time.Duration) asker {
+	return asker{Cluster: cluster, http: http.Client{Transport: cluster.Transport(), Timeout: timeout}}
 }
 
 // ask tries one node and decodes its answer.
@@ -34,11 +33,10 @@ func (a *asker) ask(ctx context.Context, method, path string, body []byte, answe
 			a.leave()
 		}
 	}()
-	req, err := http.NewRequestWithContext(ctx, method, a.nodes[a.node]+path, bytes.NewReader(body))
+	req, err := a.Request(ctx, method, a.Nodes[a.node]+path, body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return err
@@ -51,7 +49,7 @@ func (a *asker) ask(ctx context.Context, method, path string, body []byte, answe
 }
 
 // leave makes the next request go to the next node.
-func (a *asker) leave() { a.node = (a.node + 1) % len(a.nodes) }
+func (a *asker) leave() { a.node = (a.node + 1) % len(a.Nodes) }
 
 // nodeCounter knows how many nodes the Elasticsearch cluster has. The cluster's own
 // status does not tell for long: it makes new copies on the nodes that are left, and
@@ -61,8 +59,8 @@ type nodeCounter struct {
 	seen atomic.Int64 // -1 until the first answer or failure
 }
 
-func newNodeCounter(urls string) *nodeCounter {
-	n := &nodeCounter{asker: newAsker(urls, 5*time.Second)}
+func newNodeCounter(cluster esbulk.Cluster) *nodeCounter {
+	n := &nodeCounter{asker: newAsker(cluster, 5*time.Second)}
 	n.seen.Store(-1)
 	return n
 }
@@ -91,7 +89,7 @@ func (n *nodeCounter) look(ctx context.Context) {
 	var health struct {
 		Nodes int64 `json:"number_of_nodes"`
 	}
-	for range n.nodes {
+	for range n.Nodes {
 		// A node without a master would otherwise wait for one for 30 seconds.
 		if err := n.ask(ctx, http.MethodGet, "/_cluster/health?master_timeout=3s", nil, &health); err == nil {
 			break

@@ -358,12 +358,13 @@ func TestReplicaIsRefused(t *testing.T) {
 	}
 	const dir, port = "/tmp/replica", "5433"
 	t.Cleanup(func() { inPostgres("pg_ctl -D " + dir + " -m immediate stop; rm -rf " + dir) })
-	inPostgres("set -e; rm -rf " + dir + "; pg_basebackup -h 127.0.0.1 -D " + dir + " -c fast; touch " + dir + "/standby.signal; " +
+	inPostgres("set -e; rm -rf " + dir + "; pg_basebackup -D " + dir + " -c fast; touch " + dir + "/standby.signal; " +
 		"pg_ctl -D " + dir + " -o '-p " + port + "' -w -l " + dir + "/log start")
 	u, err := url.Parse(databaseURL)
 	must(t, err)
 	// Its port is not published, so this address only works on Linux.
 	u.Host = compose(t, "exec", "-T", "postgres", "hostname", "-i") + ":" + port
+	u.RawQuery = "sslmode=disable" // it has the settings of a new installation
 
 	tg := newTarget(t, newTopic(t, 1, nil))
 	for _, p := range []*process{start(t, tg, "-dsn", u.String()), launch(t, fanoutBinary, "-dsn", u.String())} {

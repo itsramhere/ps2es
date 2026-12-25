@@ -5,16 +5,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"strings"
 
+	"elastic-proj/internal/esbulk"
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/reconcile"
 )
 
 type config struct {
 	dsn           string
-	brokers       []string
-	elasticsearch string
+	kafka         pipeline.Kafka
+	elasticsearch esbulk.Cluster
 	reconcile.Config
 }
 
@@ -23,13 +23,13 @@ type config struct {
 func parseConfig(args []string, getenv func(string) string, out io.Writer) (config, error) {
 	env := pipeline.Env(getenv)
 	var c config
-	var brokers string
+	var brokers, elasticsearch string
 	fs := flag.NewFlagSet("reconciler", flag.ContinueOnError)
 	fs.SetOutput(out)
 	// The default is not shown, because the environment's may hold a password.
 	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
-	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
+	fs.StringVar(&elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.Topic, "topic", pipeline.Topic, "change topic that the indexer reads")
 	fs.StringVar(&c.Index, "index", pipeline.Index, "index to check (not an alias)")
 	fs.StringVar(&c.Group, "group", "", "consumer group of the index's indexer (default indexer-<index>)")
@@ -46,7 +46,13 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	if c.dsn == "" {
 		c.dsn = env("DATABASE_URL", pipeline.DatabaseURL)
 	}
-	c.brokers = strings.Split(brokers, ",")
+	var err error
+	if c.kafka, err = pipeline.KafkaFrom(brokers, getenv); err != nil {
+		return config{}, err
+	}
+	if c.elasticsearch, err = pipeline.ElasticsearchFrom(elasticsearch, getenv); err != nil {
+		return config{}, err
+	}
 	if c.Group == "" {
 		c.Group = pipeline.Group(c.Index)
 	}
@@ -62,5 +68,5 @@ func (c config) validate() error {
 	case c.SettleTimeout < reconcile.MinSettleTimeout:
 		return fmt.Errorf("settle-timeout must be at least %s", reconcile.MinSettleTimeout)
 	}
-	return pipeline.CheckElasticsearchURLs(c.elasticsearch)
+	return nil
 }

@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"time"
 
+	"elastic-proj/internal/esbulk"
 	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/reconcile"
 	"elastic-proj/internal/transform"
@@ -25,8 +25,8 @@ Run "reindexer build -h" or "reindexer switch -h" for the flags.
 type config struct {
 	command       string // "build" or "switch"
 	dsn           string
-	brokers       []string
-	elasticsearch string
+	kafka         pipeline.Kafka
+	elasticsearch esbulk.Cluster
 	topic         string
 	index         string
 	alias         string
@@ -52,13 +52,13 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	}
 	env := pipeline.Env(getenv)
 	c := config{command: args[0], mapping: transform.Index}
-	var brokers, mapping string
+	var brokers, elasticsearch, mapping string
 	fs := flag.NewFlagSet("reindexer "+c.command, flag.ContinueOnError)
 	fs.SetOutput(out)
 	// The default is not shown, because the environment's may hold a password.
 	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
-	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
+	fs.StringVar(&elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic that the indexer reads")
 	fs.StringVar(&c.index, "index", "", "index to work on (required)")
 	fs.StringVar(&c.alias, "alias", pipeline.Alias, "read alias")
@@ -87,12 +87,17 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	if c.dsn == "" {
 		c.dsn = env("DATABASE_URL", pipeline.DatabaseURL)
 	}
-	c.brokers = strings.Split(brokers, ",")
+	var err error
+	if c.kafka, err = pipeline.KafkaFrom(brokers, getenv); err != nil {
+		return config{}, err
+	}
+	if c.elasticsearch, err = pipeline.ElasticsearchFrom(elasticsearch, getenv); err != nil {
+		return config{}, err
+	}
 	if c.group == "" {
 		c.group = pipeline.Group(c.index)
 	}
 	if mapping != "" {
-		var err error
 		if c.mapping, err = readMapping(mapping); err != nil {
 			return config{}, err
 		}
@@ -116,7 +121,7 @@ func (c config) validate() error {
 	case c.command == "switch" && c.settleTimeout < reconcile.MinSettleTimeout:
 		return fmt.Errorf("settle-timeout must be at least %s", reconcile.MinSettleTimeout)
 	}
-	return pipeline.CheckElasticsearchURLs(c.elasticsearch)
+	return nil
 }
 
 // readMapping refuses a file without mappings: Elasticsearch would accept an

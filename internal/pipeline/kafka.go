@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -51,12 +52,20 @@ func unanswered(err error) bool {
 	return ok && failed.Op == "dial" || kgo.IsRetryableBrokerErr(err) || kerr.IsRetriable(err)
 }
 
+// Kafka says how to reach a Kafka cluster.
+type Kafka struct {
+	Brokers []string
+	TLS     *tls.Config // nil for connections without encryption
+}
+
 // NewKafkaClient returns a client that also leaves a broker that is silent or cut off.
-func NewKafkaClient(brokers []string, options ...kgo.Opt) (*kgo.Client, error) {
-	options = append(options, kgo.SeedBrokers(brokers...))
-	cluster := len(brokers) > 1
+func NewKafkaClient(kafka Kafka, options ...kgo.Opt) (*kgo.Client, error) {
+	options = append(options, kgo.SeedBrokers(kafka.Brokers...))
+	cluster := len(kafka.Brokers) > 1
 	if cluster {
-		options = append(options, kgo.MetadataMaxAge(metadataMaxAge), kgo.Dialer(dialBroker))
+		options = append(options, kgo.MetadataMaxAge(metadataMaxAge), kgo.Dialer(brokerDialer(kafka.TLS)))
+	} else if kafka.TLS != nil {
+		options = append(options, kgo.DialTLSConfig(kafka.TLS))
 	}
 	client, err := kgo.NewClient(options...)
 	if err != nil {
@@ -94,13 +103,22 @@ func dropSilentBrokers(client *kgo.Client) {
 	}
 }
 
-func dialBroker(ctx context.Context, network, address string) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: brokerPatience}
-	conn, err := dialer.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, err
+// brokerDialer returns a function that connects, and also agrees on the encryption if there
+// is any, within brokerPatience.
+func brokerDialer(config *tls.Config) func(ctx context.Context, network, address string) (net.Conn, error) {
+	dial := (&net.Dialer{}).DialContext
+	if config != nil {
+		dial = (&tls.Dialer{Config: config}).DialContext
 	}
-	return &brokerConn{Conn: conn}, nil
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, brokerPatience)
+		defer cancel()
+		conn, err := dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &brokerConn{Conn: conn}, nil
+	}
 }
 
 // brokerConn is a connection to a broker that has to answer the first question soon. A
