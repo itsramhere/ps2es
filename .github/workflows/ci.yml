@@ -29,7 +29,7 @@ jobs:
       - name: Vet
         run: |
           go vet ./...
-          for tag in smoke integration faults cluster bench; do go vet -tags "$tag" ./test; done
+          for tag in smoke integration faults cluster bench apps restore upgrade; do go vet -tags "$tag" ./test; done
       - name: Unit tests
         run: go test -race ./...
       - name: Alert rules
@@ -53,3 +53,44 @@ jobs:
       - name: Logs of the stack
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200
+
+  secure:
+    name: Secure stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SECURE: 1
+      APPS: ""
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Start the stack
+        run: make up
+      - name: Smoke test
+        run: make smoke
+      - name: Integration tests
+        run: make integration
+      - name: Logs of the stack
+        if: failure()
+        run: docker compose -p elastic-sync-secure logs --no-color --tail 200
+
+  containers:
+    name: Programs in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SECURE: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the images and start the stack
+        run: make up
+      - name: Kill every container and change the index
+        run: make containers
+      - name: Logs of the stack
+        if: failure()
+        run: docker compose -p elastic-sync-secure logs --no-color --tail 200

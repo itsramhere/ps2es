@@ -39,9 +39,10 @@ use each part.
 | `reconciler` | Compares every row with its document. On request it makes Debezium send wrong and missing ones again, and hides documents without a row. |
 | `reindexer` | Copies the table into a second index, checks it, and moves the alias that searches use. |
 | `loadgen` | Inserts, updates, deletes and re-inserts products. On request it also changes categories and brands. |
+| `backup` | Copies Postgres once a day, checks the copy, and removes old ones. Only with `BACKUP_DIR`. |
 | Prometheus and Grafana | Show the delays, the backlog and the dead letters, and raise the alerts. Optional. |
 
-The five programs are in Go, with the standard library and small clients for Postgres,
+The six programs are in Go, with the standard library and small clients for Postgres,
 Kafka and Prometheus. Postgres, Debezium, Kafka and Elasticsearch run in Docker.
 
 ## Design decisions
@@ -171,16 +172,27 @@ the index was made. So the indexer first looks for a node that is in touch with 
 asks that one. The reconciler does the same before it reads what it may report as a
 difference, and the reindexer before it reads where the alias points.
 
+**A restore starts everything after Postgres anew.** The version of a document is a log position,
+and a restored Postgres goes back to a lower one. Elasticsearch would refuse every new change of a
+row that it knows from before, and that refusal is what normally makes repeated events harmless, so
+nothing would show it. Keeping the topics and the index would save time but leave searches wrong. So
+only Postgres is backed up, and [a restore](REFERENCE.md#restore) makes new topics and a new index.
+
+**The secure stack is an option, not the default.** Trying the pipeline should take one command,
+and tests with plain connections are easier to follow. Both use the same Compose file, and
+`deploy/secure.yml` only adds to it.
+
 ## Known limits
 
 - **One of each, by default.** There is one Kafka broker and one Elasticsearch node. Losing
-  the volume of Kafka or Postgres means starting again with `make clean && make up`.
+  the volume of Kafka means starting again with `make clean && make up`, and losing that of
+  Postgres means a [restore](REFERENCE.md#restore).
 - **The cluster runs on one computer.** Its tests take away nodes and their disks, not
   hardware. Kafka confirms a write once two nodes have it in memory, and writes it to disk
   later. If the computer itself loses power, all three can lose the same last changes.
   Three real machines would have to lose power at once.
 - **One Postgres and one Debezium, also in the cluster.** While one of them is away, changes
-  wait. The indexers, `fanout` and the programs run on the host.
+  wait.
 - **A frozen or unplugged node stops changes for a while.** The others notice it after up to
   30 seconds, and Elasticsearch needs up to a minute and a half if it was the master.
   [The reference](REFERENCE.md#what-it-survives) has the times.
@@ -210,12 +222,18 @@ difference, and the reindexer before it reads where the alias points.
 - **One Postgres cluster.** After moving to another one, build the index again.
 - **A new column needs code.** The table and the document are fixed in `internal/cdc` and
   `internal/transform`.
-- **The change topics only grow.** Their events are kept for ever, and only `make clean`
-  gives the space back.
-- **Nothing supervises the indexers and `fanout`.** They run on the host. If one stops,
-  start it again.
-- **No security.** There are no real passwords and no encryption, and all ports are bound
-  to 127.0.0.1. The stack is for local development.
+- **The change topics keep deleted rows.** Of each row that ever existed they keep the last
+  event, also after its delete, so that an index can be filled from them. That event holds what
+  the row held.
+- **Security is optional.** Without `SECURE=1` there are no real passwords and no encryption, and
+  nothing starts the indexers and `fanout` again. That stack is for local development.
+- **What the secure stack leaves open.** Grafana, Prometheus and the exporters have no login. The
+  secrets are plain files, readable by their owner and root. Whoever may use Docker on the computer
+  may read everything.
+- **A restore loses the end of the log.** Postgres copies its log at least once a minute. What was
+  committed after the last copy is gone if its disk is lost.
+- **A restore and a new big version of Postgres rebuild everything.** The first copy of the tables
+  and the new index read every row. Nothing may write to Postgres until then.
 - **Only tested on Linux.** Docker Desktop on macOS or Windows, and WSL, should work with
   the settings [described in the reference](REFERENCE.md#monitoring), but nobody has tried
   them.

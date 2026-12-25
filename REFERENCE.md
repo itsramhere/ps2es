@@ -30,19 +30,19 @@ docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-cons
 
 ## Ports
 
-All are bound to 127.0.0.1. There is no authentication worth the name (Postgres
-is `postgres`/`postgres`), so this is for local development only.
+All are bound to 127.0.0.1. Without [`SECURE=1`](#secure-stack) there is no authentication worth the
+name (Postgres is `postgres`/`postgres`), so the plain stack is for local development only.
 
 | Service        | Port | Override with        |
 |----------------|------|----------------------|
 | Postgres       | 5432 | `POSTGRES_PORT`      |
 | Kafka          | 9092 | `KAFKA_PORT`         |
-| Kafka Connect  | 8083 | `CONNECT_PORT`       |
+| Kafka Connect  | 8083, none with `SECURE=1` | `CONNECT_PORT` |
 | Elasticsearch  | 9200 | `ELASTICSEARCH_PORT` |
 | Grafana        | 3000 | `GRAFANA_PORT`       |
 | Prometheus     | 9090 | `PROMETHEUS_PORT`    |
 | Kafka and Postgres exporters | 9308, 9187 | fixed, `prometheus.yml` names them |
-| Indexers' metrics | 9101 to 9104 | the indexer's `-metrics`, and `prometheus.yml` |
+| Indexers' metrics | 9101 to 9104, none in containers | the indexer's `-metrics`, and `prometheus.yml` |
 
 The [cluster](#cluster) also uses 9093 and 9094 for Kafka (`KAFKA_PORT_2`, `KAFKA_PORT_3`), and
 9201 and 9202 for Elasticsearch (`ELASTICSEARCH_PORT_2`, `ELASTICSEARCH_PORT_3`). Its containers
@@ -59,6 +59,7 @@ cmd/fanout/          passes changes of categories and brands on to their product
 cmd/loadgen/         load generator
 cmd/reconciler/      compares Elasticsearch with Postgres and repairs it
 cmd/reindexer/       builds another index and moves the read alias to it
+cmd/backup/          daily backups of Postgres
 internal/cdc/        change event parsing and the version rule
 internal/transform/  the search document and its index mapping
 internal/esbulk/     versioned bulk writes with retries
@@ -68,13 +69,17 @@ internal/products/   reading and touching products, with their categories and br
 internal/bench/      arithmetic of the benchmarks
 internal/reconcile/  finding, confirming and repairing differences
 deploy/              Compose files, connector config, topic and connector setup
+deploy/postgres/     settings, accounts, archiving and restoring of Postgres
+deploy/kafka/        what each account may do in Kafka
+deploy/secrets/      certificates and passwords of the secure stack, not in Git
 deploy/mappings/     an example of a changed index mapping
 deploy/monitoring/   Prometheus configuration and alerts, Grafana dashboard
 migrations/          Postgres schema, applied when the database is first created
 test/                tests against the stack (build tags "smoke", "integration", "faults",
-                     "cluster") and the benchmarks ("bench")
+                     "cluster", "apps", "restore", "upgrade") and the benchmarks ("bench")
 benchmarks/          raw results behind the tables in BENCHMARKS.md
 assets/              the demo in README.md
+Dockerfile           the images of the programs and of the backup
 ```
 
 `make clean` is needed to apply a change to `001_products.sql`. `make up` applies the
@@ -187,6 +192,180 @@ whose disk is lost or damaged, here the second Kafka node:
 cluster without remembering how it voted before. Two such nodes could agree to forget
 settled facts, and the third would follow them.
 
+## Secure stack
+
+```sh
+make down                          # stop the plain stack, if it runs; it keeps its data
+echo SECURE=1 >>deploy/.env        # every target needs SECURE=1; this file sets it for all
+make up                            # or, without the file: make up SECURE=1
+```
+
+`SECURE=1` works alone or with `CLUSTER=1`. It needs Docker Engine 26 or newer, and is a stack of
+its own: data does not move between it and the plain one. `make` and Compose read `deploy/.env`,
+which Git ignores. It is the place for everything that must last, one `NAME=value` per line.
+
+- All connections are encrypted, and the programs check whom they talk to.
+- Postgres and Elasticsearch ask for a password, Kafka for a certificate. The programs do not
+  start with a wrong one.
+- Kafka Connect has no login of its own, so it can only be reached from inside its container.
+- Every program has [an account of its own](#accounts) with the rights that it needs.
+- The indexers and `fanout` [run in containers](#programs-in-containers).
+- All ports stay bound to 127.0.0.1.
+- Grafana and Prometheus have no login, and the exporters none either.
+
+### Accounts
+
+| Account | Postgres | Kafka | Elasticsearch |
+|---|---|---|---|
+| `connect` | replication, read the 3 tables, write the heartbeat table | write its topics | |
+| `indexer` | read the 3 tables | read the products, write dead letters | create, read and write `products*`, alias |
+| `fanout` | read the 3 tables, touch products | read categories and brands, write dead letters | |
+| `reconciler` | as `fanout`, and see the replication | see positions | read and write `products*` |
+| `reindexer` | as `reconciler` | read the products, set positions of `indexer-*` | as `indexer` |
+| `backup` | replication | | |
+| `monitoring` | statistics | see positions | health of the cluster |
+| `search` | | | read through `products_read` only |
+| `postgres`, `admin` | everything | everything | everything |
+
+The rights are in `deploy/postgres/accounts.sql`, `deploy/kafka/rules.txt` and
+`deploy/elasticsearch-roles.yml`. `make up` applies them. An application that searches uses `search`:
+
+```sh
+curl -s --cacert deploy/secrets/ca.crt -u "search:$(cat deploy/secrets/passwords/elasticsearch-search)" \
+  'https://localhost:9200/products_read/_search?size=3' | jq
+```
+
+An application that changes products needs an account in Postgres, which you add yourself. It must
+not be one of those above.
+
+The commands in this document for the plain stack become:
+
+- `docker compose -p elastic-sync-secure`, or `elastic-sync-cluster-secure` with `CLUSTER=1`,
+  instead of `docker compose -f deploy/docker-compose.yml`
+- the tools in the Kafka container also need `--command-config /etc/kafka/client.properties`
+- `curl` needs `https`, `--cacert` and `-u admin:...` as above
+
+The programs also run outside containers, with these variables besides `$DATABASE_URL`,
+`$KAFKA_BROKERS` and `$ELASTICSEARCH_URL`:
+
+| Variable | Holds |
+|---|---|
+| `KAFKA_CA_FILE`, `KAFKA_CERT_FILE`, `KAFKA_KEY_FILE` | the authority to trust, and the program's own certificate and key; all or none |
+| `ELASTICSEARCH_CA_FILE` | the authority to trust |
+| `ELASTICSEARCH_USER`, `ELASTICSEARCH_PASSWORD_FILE` | the login; a login in the URL is refused, because URLs appear in logs |
+| `PGPASSFILE` | the usual password file of Postgres; `sslmode` and `sslrootcert` go in the URL |
+
+### Certificates and passwords
+
+`make up` creates two private certificate authorities, all certificates and random passwords in
+`deploy/secrets`, and never replaces one that exists. **Keep a copy of this directory in a safe
+place.** Whoever has it can do everything. No backup contains it.
+
+The certificates end after 397 days. The alert `CertificateEndsSoon` starts 30 days before. New ones
+from the same authority work beside the old ones:
+
+```sh
+deploy/make-secrets.sh --renew
+make roll
+```
+
+To change a password, delete its file in `deploy/secrets/passwords` and run `make up`.
+The programs get it when their containers are replaced, so run `make roll` after it.
+
+### Programs in containers
+
+With `SECURE=1`, or with `APPS=1` on the plain stack, `make up` also starts two indexers and one
+`fanout` in containers. Docker starts them again after a crash and after a reboot, like
+every other part. `make apps` replaces them by the present version of the code. `INDEXERS=4` starts
+another number. `make reconcile`, `make reindex` and `make recover` use containers as well.
+`make index` and `make fanout` are then refused.
+
+To [change the index](#reindexing), the terminals are replaced by two settings in `deploy/.env`:
+
+1. Build it: `make reindex ARGS="build -index products_v2 -mapping deploy/mappings/name-prefix.json"`
+2. Add `INDEXER_NEXT_INDEX=products_v2` and run `make apps`. This starts an indexer for it beside
+   the others.
+3. Move searches: `make reindex ARGS="switch -index products_v2"`. The way back is open as long as
+   both run.
+4. To retire the old index, set `INDEXER_INDEX=products_v2`, remove `INDEXER_NEXT_INDEX`, and run
+   `make apps`. Then delete the old index and its group.
+
+## Backups
+
+```sh
+echo BACKUP_DIR=/mnt/backups/catalog >>deploy/.env   # needs SECURE=1
+make up
+make backup    # another one now, for example before a risky change
+```
+
+**`BACKUP_DIR` must be on another machine**, for example a network mount. A copy on this one is
+lost together with it.
+
+Postgres copies its log there all the time, at least once a minute while something changes. The
+container `backup` copies the whole database once a day, checks the copy, and keeps the last 7
+(`BACKUP_KEEP`) with the log since the oldest of them. If the machine is lost, about the last minute
+of changes is lost with it.
+
+Only Postgres is backed up. Kafka and Elasticsearch are filled from it again. `deploy/secrets`,
+`deploy/.env` and this directory need a copy of their own. Three alerts watch the backups.
+**Try a restore on another machine from time to time.** Only that shows that the
+copies, the secrets and the steps are complete.
+
+### Restore
+
+```sh
+make restore TIME="2026-01-31 12:00 UTC"   # the state at that moment
+make restore                               # the last state that was archived
+```
+
+It first asks. Then it does this, and searches keep the old index until the end:
+
+1. Stop the programs and Debezium.
+2. Keep the present data under another name, copy the newest backup before `TIME`, and replay the
+   log up to `TIME`.
+3. Delete the change topics, the dead letters, the groups and Debezium's position.
+4. Start as on the first day, with a new slot and a first copy of the tables.
+5. Build a new index `products_r...`, start its indexers, check it, and move the alias.
+6. Make a new backup.
+
+The backups from after `TIME` belong to a history that no longer exists. Later restores leave them out.
+
+Stop whatever writes to Postgres before. If the restore stops at any point, run `make restore`
+again, and it goes on. On a new machine, bring back `deploy/secrets` and `deploy/.env` first.
+
+**Never restore Postgres alone.** Its log position goes back with it, and the indexer uses that as
+the version of the documents. Elasticsearch would refuse every new change to a row that it knows
+from before. Searches would stay wrong without any error.
+
+With about 4,300 products it took two and a half minutes. Most of that is starting and stopping. With more
+rows, the copy, the log and the new index take longer.
+
+## Upgrades
+
+Change the version in the Compose file, make a backup, and:
+
+| Part | How | Pause |
+|---|---|---|
+| The programs of this project | `make apps` | the partitions move, some seconds |
+| Kafka, Elasticsearch, Debezium, Postgres to a small version | `make roll` | with `CLUSTER=1` one node at a time, as when a node [is stopped](#what-it-survives). Writes to Postgres fail while it restarts. Without `CLUSTER=1`, searches fail too while Elasticsearch restarts |
+| Postgres to a big version, such as 17 to 18 | `make upgrade-postgres` | nothing may write to Postgres; searches go on |
+
+`make roll` replaces every container, waits until all copies are back before it takes the next node,
+and can be run again if it stops. Read the notes of each new version first. **Elasticsearch cannot go back** to an older version once
+the new one has run. Kafka can, until you tell it that the upgrade is finished. A few days later, for
+example for version 4.4:
+
+```sh
+docker compose -p elastic-sync-cluster-secure exec kafka /opt/kafka/bin/kafka-features.sh \
+  --bootstrap-server localhost:19092 --command-config /etc/kafka/client.properties \
+  upgrade --release-version 4.4
+```
+
+`make upgrade-postgres` dumps the old database, loads it into the new version, and then does steps 3
+to 5 of the [restore](#restore), because the log position starts anew. The old data stays in the
+volume. It expects the directory layout of the Postgres images from version 18 on. Change the version
+of `backup` in the `Dockerfile` as well.
+
 ## Tables
 
 `products.category` and `products.brand` hold codes, and refer to the tables `categories`
@@ -226,11 +405,16 @@ Topic `cdc.public.products`, 6 partitions. The key is `{"id": N}`, so all change
 to one row share a partition and stay in order. Do not change the partition count
 on a topic that holds data.
 
-The topic keeps every event for ever (`retention.ms=-1`). An indexer whose group
-has no offsets fills its index by replaying the whole topic, so an expired event
-would be a missing change. The cost is disk space that only `make clean` gives
-back. An index that [the reindexer](#reindexing) builds comes from Postgres and
-needs only the events since its build began.
+Of each row the topic keeps the latest event for ever and removes older ones after a day
+(`cleanup.policy=compact`). An indexer whose group has no offsets fills its index by replaying
+the whole topic. The latest event is enough for that: it holds the whole row, and a delete is an
+event too. The disk space therefore depends on how many rows there ever were and on the
+changes of about a day, not on all changes. Each partition also keeps the file that it writes to, of up to
+1 GB. An index that [the reindexer](#reindexing) builds comes from Postgres and needs only the
+events since its build began.
+
+The last event of a deleted row stays, and with it what the row held (`before`). If you have to erase such
+data, for example by law, this topic is one of the places to look at.
 
 Each value is the full Debezium envelope as JSON without the embedded schema:
 `op` (`c`, `u`, `d`, or `r` for snapshot rows), `before`, `after`, `source`
@@ -394,7 +578,8 @@ builds does not have this problem.
 Topic `cdc.public.products.dlq` takes those of the indexer and of `fanout`. It holds the original key and value, with the headers
 `error`, `topic`, `partition` and `offset`. A crash can write the same dead letter
 twice. Until the row changes again, its document stays as it was before the failed
-event. To list them:
+event. Kafka removes a dead letter after 30 days, or what `DLQ_RETENTION_DAYS` says when `make up` runs.
+To list them:
 
 ```sh
 docker compose -f deploy/docker-compose.yml exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
@@ -726,7 +911,8 @@ make test-alerts  # unit tests of the alert rules, needs no stack
 `make down` stops the monitoring with the rest and keeps its history. `make clean`
 deletes it.
 
-Prometheus runs in a container and the indexers do not. On Linux it uses the host's
+With the [programs in containers](#programs-in-containers), Prometheus finds the indexers by name.
+Otherwise it runs in a container and the indexers do not. On Linux it uses the host's
 network to reach them, and elsewhere the name `host.docker.internal` that Docker
 Desktop provides. The Makefile chooses by `uname`. With Docker Desktop inside WSL, use
 `make monitoring HOST_NETWORK=`, and the same for `down` and `clean`.
@@ -749,6 +935,7 @@ ports, and `-metrics ""` turns them off.
 | `indexer_commit_to_indexed_seconds` | from the commit in Postgres until Elasticsearch had stored the change |
 | `indexer_commit_to_searchable_seconds` | from the commit in Postgres until a search found the change |
 | `indexer_searchable_pending_seconds` | how long the change being measured has waited so far, 0 if there is none |
+| `indexer_certificate_expiry_timestamp_seconds` | when the certificate of each `server`, and the indexer's own, ends |
 
 The two delays differ. Elasticsearch shows new documents to searches only after a
 refresh, once a second by default.
@@ -762,6 +949,9 @@ refresh, once a second by default.
   seconds, it would stop until the next one.
 
 Both delays compare the clock of Postgres with that of the indexer's host.
+
+The container `backup` serves `backup_last_success_timestamp_seconds`, the time of the last good
+backup, on port 9105 inside the project's network.
 
 `fanout` has no metrics of its own. The dashboard shows how many changes of categories and
 brands wait for it.
@@ -780,6 +970,10 @@ brands wait for it.
 | `SearchableDelayHigh` | For 3 minutes, one change in ten has taken more than 10 seconds to become searchable, or one has waited over a minute. | After an outage, wait for the lag to drain. Otherwise compare the two delays: if only this one is high, Elasticsearch is slow to refresh or search. |
 | `KafkaCopiesMissing` | For a minute, partitions have had fewer copies than they should. Everything goes on, but losing another node now would stop it. | Start the missing Kafka node with `make up CLUSTER=1`, or [replace it](#replace-a-node). |
 | `ElasticsearchNodeMissing` | For a minute, an indexer has seen fewer Elasticsearch nodes than it was given. With the cluster, everything goes on. | `make up`, with `CLUSTER=1` for the cluster, or [replace the node](#replace-a-node). Needs a running indexer. |
+| `CertificateEndsSoon` | A certificate ends within 30 days. After that nothing can connect to that server. | [Renew them](#certificates-and-passwords). |
+| `BackupTooOld` | There has been no good [backup](#backups) for over a day. | Read the log of `backup`. Often the directory is full or its mount is gone. |
+| `LogNotArchived` | Postgres cannot copy its log. Newer changes could not be restored, and its disk fills up. | Read the log of `postgres`. |
+| `BackupNotRunning` | Postgres archives its log, but the container `backup` does not run. | `make apps`. |
 | `MonitoringSourceDown` | Prometheus gets no data from Kafka or Postgres, so other alerts cannot fire. | Check that the service itself runs, then `make monitoring`. |
 
 ## Tests
@@ -791,14 +985,26 @@ make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 10 minutes or more
 make faults        # kills each part of the stack, about 40 minutes
 make cluster-faults CLUSTER=1   # takes away nodes of the cluster, about two hours
+make containers SECURE=1        # kills every container of the running stack, 6 minutes
+make restore-test SECURE=1 BACKUP_DIR=...   # restores to earlier moments, about 15 minutes
+make upgrade-test SECURE=1      # from Postgres 17, in a stack of its own, about 7 minutes
+make upgrade-test SECURE=1 CLUSTER=1        # from older versions of everything, about 15 minutes
 ```
 
-`make smoke` and `make integration` also run on the cluster, with `CLUSTER=1`.
+`make smoke` and `make integration` also run on the cluster, with `CLUSTER=1`, and on the
+[secure stack](#secure-stack), with `SECURE=1 APPS=`. The tests start their own indexers, and
+those in the containers would take their events, so start that stack with `make up SECURE=1 APPS=`.
+
+`make restore-test` brings the running stack back to an earlier state and changes its
+`deploy/.env`. Do not run it on data that you need. `make upgrade-test` needs the ports, so stop other
+stacks first.
+
 `.github/workflows/cluster.yml` runs the smoke test and the fault tests on it, only when
 somebody starts it by hand.
 
 `.github/workflows/ci.yml` runs the first four on every push, with the race detector and
-checks of formatting and `go.mod`.
+checks of formatting and `go.mod`. Beside them it runs the smoke and integration tests and
+`make containers` on the secure stack.
 
 Do not run `make load` or `make fanout` during `make integration`. The tests remove their own
 rows, indices, topics and groups, but their product events stay in the change

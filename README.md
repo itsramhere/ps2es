@@ -26,6 +26,10 @@ in Go writes them to Elasticsearch.
 - A change that can never be indexed goes to a dead-letter topic. The others go on.
 - Optional [cluster](REFERENCE.md#cluster) of three Kafka and three Elasticsearch nodes.
   Losing any one of each loses no committed change, and the rest go on.
+- Optional [secure stack](REFERENCE.md#secure-stack): encrypted connections, and an account with
+  limited rights for every program. The programs run in containers and come back by themselves.
+- [Backups](REFERENCE.md#backups) of Postgres, a restore to any minute that also rebuilds
+  everything behind it, and tested steps for [upgrades](REFERENCE.md#upgrades).
 - Optional Grafana dashboard and Prometheus alerts. The alerts are not sent anywhere.
 
 ## How it works
@@ -111,6 +115,14 @@ first, because both stacks use the same ports, and read [cluster](REFERENCE.md#c
 make up CLUSTER=1   # needs Docker Engine 25 or newer
 ```
 
+With `SECURE=1`, every connection is encrypted, every program has its own account, and the
+indexers and `fanout` run in containers. It needs Docker Engine 26 or newer. Read
+[secure stack](REFERENCE.md#secure-stack) first.
+
+```sh
+make up SECURE=1
+```
+
 ## Usage
 
 | Command | What it does |
@@ -123,6 +135,8 @@ make up CLUSTER=1   # needs Docker Engine 25 or newer
 | `make reconcile ARGS="-repair"` | Check, repair, check again |
 | `make recover` | Replace a [lost replication slot](REFERENCE.md#a-lost-replication-slot) and repair the index |
 | `make reindex ARGS="..."` | [Build another index or switch to it](REFERENCE.md#reindexing) |
+| `make backup SECURE=1` / `make restore SECURE=1` | [Back up](REFERENCE.md#backups) Postgres, or bring everything back; both need `BACKUP_DIR` |
+| `make roll` / `make upgrade-postgres` | [Upgrade](REFERENCE.md#upgrades) the containers, or the data of Postgres |
 | `make monitoring` | Start the [dashboard and alerts](REFERENCE.md#monitoring) |
 
 [REFERENCE.md](REFERENCE.md) has the options, the [ports](REFERENCE.md#ports) and the rest.
@@ -152,9 +166,9 @@ rows keep changing. In all 18 cases, no difference between table and index was f
 ## Project structure
 
 ```
-cmd/          indexer, fanout, loadgen, reconciler, reindexer
+cmd/          indexer, fanout, loadgen, reconciler, reindexer, backup
 internal/     shared Go packages
-deploy/       Compose file, connector setup, mappings, monitoring
+deploy/       Compose files, setup, accounts, backup and restore, monitoring
 migrations/   Postgres schema
 test/         tests against the stack, and the benchmarks
 benchmarks/   raw benchmark results
@@ -175,16 +189,20 @@ make bench         # throughput and delay, about an hour
 make cluster-faults CLUSTER=1   # takes away nodes of the cluster, about two hours
 ```
 
+More tests [kill the containers, restore backups and upgrade](REFERENCE.md#tests) the secure stack.
+
 `make faults` and `make cluster-faults` stop and kill the containers of the stack, so do not
 use it for anything else meanwhile. Read [tests](REFERENCE.md#tests), [fault tests](REFERENCE.md#fault-tests)
 and [benchmarks](REFERENCE.md#benchmarks) before the longer ones.
 
-GitHub runs the first four on every push.
+GitHub runs the first four on every push, and the last two of them also on the secure stack.
 
 ## Limitations
 
-- For local development only: no real passwords, no encryption, and everything on one
-  computer. The cluster survives the loss of a node, not of that computer.
+- Everything runs on one computer. The cluster survives the loss of a node, not of that
+  computer. For that there are the backups.
+- Without `SECURE=1` it is for local development only: no real passwords and no encryption.
+- It has not run with real traffic, and no alert reaches a person.
 - One Postgres and one Debezium, also with the cluster.
 - The index is behind the table, by about a second under normal load.
 - Changes of one transaction do not appear together.
@@ -193,6 +211,6 @@ GitHub runs the first four on every push.
   operator then has to run `make recover`, which repairs the index and deletes no data.
 - A new column needs code.
 - A changed category or brand reaches its products one after another, not all at once.
-- The change topics only grow, until `make clean`.
+- The change topics keep the last event of every row, also of deleted ones.
 
 [All known limits](DESIGN.md#known-limits).
