@@ -18,6 +18,10 @@ use each part.
 - When the name or description of a category or brand changes, the document of every
   product that refers to it gets the new one, once `fanout` runs.
 
+- With the [cluster](REFERENCE.md#cluster), all of this also holds if one Kafka node and one
+  Elasticsearch node go away for good, with their disks. Changes go on reaching the index
+  meanwhile, after a pause.
+
 **What it does not guarantee**
 
 - The index is behind the table, by about a second under normal load. A search
@@ -128,11 +132,69 @@ own consumer group, whose start is noted before the copy begins, so no change fa
 between the two. [Why no change is lost](REFERENCE.md#why-no-change-is-lost) has the
 argument.
 
+**In the cluster, two nodes have every change before anybody counts on it.** Every topic has
+three copies, and Kafka confirms a write once two brokers have it. This includes the topics
+in which Kafka and Debezium keep their positions. Elasticsearch answers a write once every
+copy in use has it, and the indexer commits its offsets only then. So whatever one node
+takes with it, another has. The price is time for every write, and three times the disk
+space in Kafka.
+
+This is weaker for Elasticsearch after a loss. If the node with one of the two copies goes, writes
+go on with the other copy alone, until the third node has a new one. That starts after a minute.
+If the disk with the only copy is lost in that time, the index is gone. Postgres and
+Kafka still have everything, but the index must be [built again](REFERENCE.md#reindexing).
+
+**In the cluster, a copy that has missed writes never takes over.** It is not used in place of
+a current one, even if it is the only one there. If two of three nodes are gone, Kafka takes
+no writes and Elasticsearch has no master. The pipeline then waits, and changes wait in
+Postgres. The price is that somebody has to bring a node back.
+
+**A client leaves a node that says nothing.** A killed node closes its connections. A frozen
+or unplugged one does not, and a request to it would hang. While a request to one of
+several Elasticsearch nodes runs, the client asks the same node for a sign of life. After
+two that do not come, it sends the request to the next node. A time limit for the
+request itself would not do: a slow node under load would get the same work again from
+every retry. The programs ask Kafka every 5 seconds which brokers there are, and go to another
+broker if no answer comes within 3. The Kafka client leaves a broker that the others no longer
+name.
+
+**Each node of the cluster keeps its address.** Docker gives a container that starts the
+lowest free address, so two nodes that were away together can swap theirs. Kafka does not
+check which broker answers it. In a test, one broker then talked to the wrong one for minutes,
+did not learn who leads which partition, and still answered with what it knew before. So
+`deploy/cluster.yml` fixes the addresses. On real machines, do not reuse the address of a
+broker for another one.
+
+**A missing index must be missing in the whole cluster.** The indexer stops for good when
+its index is gone. A node also reports that when it merely has no open copy, or was cut off when
+the index was made. So the indexer first looks for a node that is in touch with the master, and
+asks that one. The reconciler does the same before it reads what it may report as a
+difference, and the reindexer before it reads where the alias points.
+
 ## Known limits
 
-- **One of each.** There is one Kafka broker and one Elasticsearch node, both on one
-  machine. The fault tests kill processes, not machines or disks. Losing the volume of
-  Kafka or Postgres means starting again with `make clean && make up`.
+- **One of each, by default.** There is one Kafka broker and one Elasticsearch node. Losing
+  the volume of Kafka or Postgres means starting again with `make clean && make up`.
+- **The cluster runs on one computer.** Its tests take away nodes and their disks, not
+  hardware. Kafka confirms a write once two nodes have it in memory, and writes it to disk
+  later. If the computer itself loses power, all three can lose the same last changes.
+  Three real machines would have to lose power at once.
+- **One Postgres and one Debezium, also in the cluster.** While one of them is away, changes
+  wait. The indexers, `fanout` and the programs run on the host.
+- **A frozen or unplugged node stops changes for a while.** The others notice it after up to
+  30 seconds, and Elasticsearch needs up to a minute and a half if it was the master.
+  [The reference](REFERENCE.md#what-it-survives) has the times.
+- **Old answers from Elasticsearch.** A node that is cut off from the others, but not from
+  its clients, goes on answering searches from the copy that it has. A node that was frozen can
+  do so for a moment when it wakes up. The setting `cluster.no_master_block: all` would stop
+  that after half a minute. It also makes every node close its copies when the master goes away.
+  In our tests searches then failed for over a minute, and some writes were answered with
+  "no such index". So it is not used.
+- **An abandoned request can still arrive.** A program leaves a node that has frozen, and does the
+  same on another one. When the frozen node wakes up, it may still carry out the first request.
+  For documents this changes nothing, because of their versions. A move of the alias also has no
+  effect then, unless somebody has moved the alias back in the meantime. After more than one
+  switch during an outage, look at the alias once all nodes are back.
 - **`TRUNCATE` is not supported.** Debezium does not send it, so the documents stay. Use
   `DELETE`, or run the reconciler with `-repair` afterwards.
 - **A long outage of Debezium needs `make recover`.** After 2 GB of log, Postgres drops the

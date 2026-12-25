@@ -24,6 +24,8 @@ in Go writes them to Elasticsearch.
 - Zero-downtime reindexing: builds a second index while searches and writes go on, then
   moves the alias.
 - A change that can never be indexed goes to a dead-letter topic. The others go on.
+- Optional [cluster](REFERENCE.md#cluster) of three Kafka and three Elasticsearch nodes.
+  Losing any one of each loses no committed change, and the rest go on.
 - Optional Grafana dashboard and Prometheus alerts. The alerts are not sent anywhere.
 
 ## How it works
@@ -101,6 +103,14 @@ make down    # stop, keep data
 make clean   # stop, delete data
 ```
 
+With `CLUSTER=1`, every one of these commands works on three Kafka and three Elasticsearch
+nodes instead. They need about 5 GB of memory after the start and 8 GB under load. Run `make down`
+first, because both stacks use the same ports, and read [cluster](REFERENCE.md#cluster).
+
+```sh
+make up CLUSTER=1   # needs Docker Engine 25 or newer
+```
+
 ## Usage
 
 | Command | What it does |
@@ -162,18 +172,20 @@ make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 10 minutes or more
 make faults        # kills each part of the stack, about 40 minutes
 make bench         # throughput and delay, about an hour
+make cluster-faults CLUSTER=1   # takes away nodes of the cluster, about two hours
 ```
 
-`make faults` stops and kills the containers of this stack, so do not use it for anything
-else meanwhile. Read [tests](REFERENCE.md#tests), [fault tests](REFERENCE.md#fault-tests)
+`make faults` and `make cluster-faults` stop and kill the containers of the stack, so do not
+use it for anything else meanwhile. Read [tests](REFERENCE.md#tests), [fault tests](REFERENCE.md#fault-tests)
 and [benchmarks](REFERENCE.md#benchmarks) before the longer ones.
 
-GitHub runs all but the last two on every push.
+GitHub runs the first four on every push.
 
 ## Limitations
 
-- For local development only: no real passwords, no encryption, one Kafka broker and one
-  Elasticsearch node.
+- For local development only: no real passwords, no encryption, and everything on one
+  computer. The cluster survives the loss of a node, not of that computer.
+- One Postgres and one Debezium, also with the cluster.
 - The index is behind the table, by about a second under normal load.
 - Changes of one transaction do not appear together.
 - `TRUNCATE` is not supported. Use `DELETE`, or run the reconciler with `-repair`.

@@ -44,6 +44,11 @@ is `postgres`/`postgres`), so this is for local development only.
 | Kafka and Postgres exporters | 9308, 9187 | fixed, `prometheus.yml` names them |
 | Indexers' metrics | 9101 to 9104 | the indexer's `-metrics`, and `prometheus.yml` |
 
+The [cluster](#cluster) also uses 9093 and 9094 for Kafka (`KAFKA_PORT_2`, `KAFKA_PORT_3`), and
+9201 and 9202 for Elasticsearch (`ELASTICSEARCH_PORT_2`, `ELASTICSEARCH_PORT_3`). Its containers
+use the network 172.30.98.0/24. If yours does too, choose the first three numbers of another
+one, as in `export CLUSTER_SUBNET=10.99.98`. Every later command needs the same value.
+
 For example, `make up POSTGRES_PORT=15432`. Pass the same value to later targets.
 
 ## Layout
@@ -62,18 +67,125 @@ internal/pipeline/   what the commands share: defaults, reading from Kafka, retr
 internal/products/   reading and touching products, with their categories and brands
 internal/bench/      arithmetic of the benchmarks
 internal/reconcile/  finding, confirming and repairing differences
-deploy/              Compose file, connector config, topic and connector setup
+deploy/              Compose files, connector config, topic and connector setup
 deploy/mappings/     an example of a changed index mapping
 deploy/monitoring/   Prometheus configuration and alerts, Grafana dashboard
 migrations/          Postgres schema, applied when the database is first created
-test/                tests against the stack (build tags "smoke", "integration", "faults")
-                     and the benchmarks ("bench")
+test/                tests against the stack (build tags "smoke", "integration", "faults",
+                     "cluster") and the benchmarks ("bench")
 benchmarks/          raw results behind the tables in BENCHMARKS.md
 assets/              the demo in README.md
 ```
 
 `make clean` is needed to apply a change to `001_products.sql`. `make up` applies the
 other two every time.
+
+## Cluster
+
+```sh
+make down                  # stop the small stack, if it runs; it keeps its data
+make up CLUSTER=1
+make index CLUSTER=1       # every target needs CLUSTER=1, or: export CLUSTER=1
+make down CLUSTER=1
+```
+
+This starts three Kafka and three Elasticsearch nodes instead of one of each, from
+`deploy/docker-compose.yml` and `deploy/cluster.yml`. It is a stack of its own: data does not
+move between it and the small one. `make faults` and `make bench` are only for the small stack.
+
+All nodes run on this computer. The cluster shows how the pipeline behaves when a node is
+lost, and does not protect from losing the computer.
+
+- **Memory.** Measured on a computer with 16 GB and 4 cores: about 5 GB after the start, and 7 to
+  8 GB under load with the monitoring, an indexer and `fanout`. `make integration` took up to
+  10 GB.
+- **Disk.** Every change is stored three times in Kafka and twice in Elasticsearch.
+- **The first minutes** after a start are slower than the rest, because seven Java programs
+  warm up at the same time. The first start takes three to four minutes, and longer on a busy
+  computer.
+- **Commands with `docker compose -f deploy/docker-compose.yml`** in this document are for the
+  small stack. For the cluster, write `docker compose -p elastic-sync-cluster` instead.
+
+`-brokers` and `-elasticsearch` of all programs, and `$KAFKA_BROKERS` and `$ELASTICSEARCH_URL`,
+take a list separated by commas. With `CLUSTER=1`, `make` passes all nodes. A program uses
+one Elasticsearch node at a time, and goes to the next one if that fails. An application that
+searches needs the same: give its client all nodes.
+
+### What it survives
+
+| What goes away | What happens |
+|---|---|
+| One Kafka node and one Elasticsearch node, whichever they are | Everything goes on after a pause. No committed change is lost. |
+| The same, with their disks | The same. [Replace them](#replace-a-node) before another one goes. |
+| Two Kafka nodes, or two Elasticsearch nodes | Nothing new reaches the index, and nothing is confirmed that could be lost. Changes wait in Postgres or in Kafka. With two Elasticsearch nodes gone, searches fail, or show an old state. |
+| Postgres or Debezium, of which there is only one | Changes wait until it is back. Searches go on. |
+| The computer | Everything stops. |
+
+How long changes pause depends on how the nodes go away. These are the times until a change
+made just after the fault was found by a search, and the longest time without a successful
+search, in the [fault tests](#fault-tests-of-the-cluster) on that computer:
+
+| Both nodes of a machine | Changes pause for | Searches fail for at most |
+|---|---|---|
+| are stopped | 1 to 6 s | 1.1 s |
+| are killed | 8 to 31 s | 1.3 s |
+| are frozen or unplugged, and the Elasticsearch node is not the master | 14 to 36 s | 33 s, mostly 12 s or less |
+| the same, and it is the master | 10 to 98 s | the same |
+| are cut off from the others, but still reached by the programs | 100 to 112 s | 6 s |
+
+Such searches ask the next node after an error, or after 3 seconds without an answer.
+
+- **Nobody announces a frozen or unplugged node.** The others wait for up to 30 seconds before
+  they give it up. If it was the Elasticsearch master, the others need about as long again,
+  twice, to agree on the next one.
+- **Searches after a freeze.** Until the others give the frozen node up, they may still hand it
+  searches, if it has a copy of the index. Each of them does so once and then prefers the other
+  copy. But a node that has never had an answer from the frozen one tries it first every time.
+  This happens when all searches went to the frozen node before, and lasts about 30 seconds.
+- **A program that starts** while the first node of its list is frozen needs 14 seconds more,
+  because it asks that one first.
+- **A node that is cut off from the others only** still answers its clients. The indexer waits
+  for the answer to its write, for 90 seconds as with any other, before it asks another node.
+- **After two Kafka nodes were killed**, one of them is not always enough to go on. A killed node
+  cannot say whether it has every change. Kafka then waits for the one that surely does, which
+  is the last one that was killed. Start them all.
+- **A new index** gets a second copy before the program that creates it writes to it. If there
+  is no place for one, that program says so after 30 seconds and goes on.
+- **After a loss, wait for green.** While Elasticsearch has only one copy of the index, losing the
+  disk with that copy means [building the index again](#reindexing).
+
+### Replace a node
+
+A node that only stopped needs `make up CLUSTER=1`, and catches up by itself. To replace a node
+whose disk is lost or damaged, here the second Kafka node:
+
+1. Make sure that the other two are in order. Neither `KafkaCopiesMissing` nor
+   `ElasticsearchNodeMissing` may name more than the node that you replace. This lists the
+   partitions with too few copies, each with the nodes that have one (`Isr`). The other two
+   must be in all of them. `curl -s localhost:9200/_cluster/health | jq` must say `green`,
+   which takes a few minutes after a loss. While it says `red`, never delete an Elasticsearch
+   volume, because it may have the only current copy.
+
+   ```sh
+   docker compose -p elastic-sync-cluster exec kafka /opt/kafka/bin/kafka-topics.sh \
+     --bootstrap-server localhost:19092 --describe --under-replicated-partitions
+   ```
+
+2. Delete the container and its volume, and start a new one. The volumes are
+   `elastic-sync-cluster_kafka-data`, `..._kafka-2-data`, `..._elasticsearch-data` and so on:
+
+   ```sh
+   docker compose -p elastic-sync-cluster rm --stop --force --volumes kafka-2
+   docker volume rm elastic-sync-cluster_kafka-2-data
+   make up CLUSTER=1
+   ```
+
+3. Wait until the command of step 1 prints nothing. For an Elasticsearch node, wait until
+   `curl -s localhost:9200/_cluster/health | jq` shows three nodes and `green`.
+
+**Never replace two at once.** A Kafka node with an empty disk votes about the state of the
+cluster without remembering how it voted before. Two such nodes could agree to forget
+settled facts, and the third would follow them.
 
 ## Tables
 
@@ -238,11 +350,12 @@ minute, and a late update could then bring the row back.
 
 | What fails | What happens |
 |---|---|
-| Network, 429, 5xx | retried with backoff until it works; only the failed items are sent again |
+| Network, 429, 5xx | retried with backoff until it works; only the failed items are sent again. With several nodes, each retry goes to the next one, also if a node says nothing at all |
 | Kafka is away | the indexer waits and goes on when it is back; it gives up only while it starts. It also stops if it cannot commit for a minute because the change topic is gone, or if that topic was created anew |
 | Postgres is away, stops, is overloaded, or a statement takes a minute | the indexer tries again every second; it gives up only while it starts, after 30 seconds. Other errors of Postgres stop it |
 | One event is malformed, or Elasticsearch cannot parse its document | dead letter; later events continue |
 | Index without fields that the documents have | the indexer refuses to start and names them: [build another index](#reindexing) |
+| One Elasticsearch node says that the index is missing | retried if the index exists, because then only this node's copy is not open |
 | Index missing or closed, wrong mapping, access refused | the process stops with an error and commits nothing for that batch |
 
 ### Index and alias
@@ -390,11 +503,9 @@ only when it is done with a category or brand, so for one with more than 15,000 
 pass a longer time, such as `-settle-timeout 5m`.
 
 Debezium confirms its log position to Postgres every second while this table
-changes, and otherwise after a [heartbeat](#change-events), every 5 seconds. On a
-quiet table the reconciler does not wait for that. It is enough that Postgres has
-sent the log and no change event has reached Kafka for `-grace` (2s). If Debezium
-stalls for longer than that while it holds events, a change on its way can be
-reported as a difference. Repairing it does no harm.
+changes, and otherwise after a [heartbeat](#change-events), every 5 seconds. The
+reconciler waits for that, so a check that has suspects takes several seconds even
+on a quiet table. `-settle-timeout` must be at least 10s for the same reason.
 
 ### What a repair does
 
@@ -632,6 +743,8 @@ ports, and `-metrics ""` turns them off.
 |---|---|
 | `indexer_events_total` | events by `outcome`: `indexed`, `superseded` or `dead_lettered` |
 | `indexer_elasticsearch_retries_total` | requests to Elasticsearch that were sent again |
+| `indexer_elasticsearch_nodes` | how many nodes the cluster has, 0 if none answers |
+| `indexer_elasticsearch_nodes_configured` | how many nodes the indexer was given |
 | `indexer_batch_duration_seconds` | from receiving a batch to committing its offsets |
 | `indexer_commit_to_indexed_seconds` | from the commit in Postgres until Elasticsearch had stored the change |
 | `indexer_commit_to_searchable_seconds` | from the commit in Postgres until a search found the change |
@@ -665,6 +778,8 @@ brands wait for it.
 | `DetailsNotPassedOn` | A change of a category or brand has waited for over 10 minutes. Searches show its old name. | `make fanout`. If it runs, read its output: it can be busy with a very large category, wait for a locked product, or have paused because the replication slot is filling up. |
 | `NewDeadLetter` | An event of the last 15 minutes could not be processed. | Look at the [dead letters](#dead-letters) and correct the row. |
 | `SearchableDelayHigh` | For 3 minutes, one change in ten has taken more than 10 seconds to become searchable, or one has waited over a minute. | After an outage, wait for the lag to drain. Otherwise compare the two delays: if only this one is high, Elasticsearch is slow to refresh or search. |
+| `KafkaCopiesMissing` | For a minute, partitions have had fewer copies than they should. Everything goes on, but losing another node now would stop it. | Start the missing Kafka node with `make up CLUSTER=1`, or [replace it](#replace-a-node). |
+| `ElasticsearchNodeMissing` | For a minute, an indexer has seen fewer Elasticsearch nodes than it was given. With the cluster, everything goes on. | `make up`, with `CLUSTER=1` for the cluster, or [replace the node](#replace-a-node). Needs a running indexer. |
 | `MonitoringSourceDown` | Prometheus gets no data from Kafka or Postgres, so other alerts cannot fire. | Check that the service itself runs, then `make monitoring`. |
 
 ## Tests
@@ -675,7 +790,12 @@ make test-alerts   # unit tests of the alert rules, need no stack
 make smoke         # changes arrive in Kafka as expected
 make integration   # the programs against the running stack, 10 minutes or more
 make faults        # kills each part of the stack, about 40 minutes
+make cluster-faults CLUSTER=1   # takes away nodes of the cluster, about two hours
 ```
+
+`make smoke` and `make integration` also run on the cluster, with `CLUSTER=1`.
+`.github/workflows/cluster.yml` runs the smoke test and the fault tests on it, only when
+somebody starts it by hand.
 
 `.github/workflows/ci.yml` runs the first four on every push, with the race detector and
 checks of formatting and `go.mod`.
@@ -685,6 +805,14 @@ rows, indices, topics and groups, but their product events stay in the change
 topic, and one of those rows cannot be indexed, so it leaves dead letters. Several
 tests read the whole topic, so they get slower with every run. After the fault tests
 or a long load, start with `make clean && make up`.
+
+Rules for the tests, each from a mistake that made one pass or fail for the wrong reason:
+
+| Rule | What enforces it |
+|---|---|
+| Every HTTP request has a time limit: send it with `web`, or with `askNode` to Elasticsearch | `TestRequestsHaveLimit`, part of `make test` |
+| A check that takes longer than its own limit is a failure, even if it succeeds | `within` and `eventually` |
+| What a test watches or compares exists before it starts | `watchAlias` ends the test; `waitConverged` waits for the alias |
 
 ## Fault tests
 
@@ -715,6 +843,7 @@ every row with its document, and then the reconciler must report exit code 0.
 | Kafka is stopped, or killed, for 30 seconds, also in the middle of a batch | The indexer waits, commits what it had finished and goes on by itself. |
 | Postgres is stopped, or killed | Debezium connects again, for heartbeats too. |
 | Postgres is stopped, or killed, while `fanout` is in the middle of a category | `fanout` and the indexer wait and go on by themselves. |
+| Debezium is frozen while it holds a change | The reconciler cannot tell, and does not report a difference. |
 | `fanout` is killed and replaced, 5 times | No product is left out. |
 | Debezium is stopped until its slot is lost, or its slot is dropped | `make up` refuses. The index is wrong until `make recover`, which repairs it while rows keep changing. |
 | `make recover` is killed at 5 points, one after another | `make up` refuses until there is a new slot and the settings are back. The next `make recover` finishes the work. |
@@ -724,6 +853,48 @@ every row with its document, and then the reconciler must report exit code 0.
 `-outage` sets the shortest length for Elasticsearch, Debezium and Kafka. From 4 minutes
 on, the Elasticsearch test also waits until `IndexerNotCatchingUp` or `NoIndexerRunning`
 fires.
+
+### Fault tests of the cluster
+
+```sh
+make up CLUSTER=1
+make cluster-faults CLUSTER=1                                   # about two hours
+make cluster-faults CLUSTER=1 ARGS="-run TestDiskLost"          # one of them
+```
+
+They also stop and kill containers, and delete the volumes of one machine. "Machine 2" stands
+for the second Kafka node and the second Elasticsearch node together. A load that changes
+rows and names, an indexer and a `fanout` run all the time.
+
+| Fault | What must happen |
+|---|---|
+| Two nodes are killed and start again in another order | Every node has its old address, and every Kafka node says the same about all topics. |
+| None | All topics have 3 copies on 3 nodes, and need 2 for each write. The index has 2 copies on 2 nodes. Debezium waits for all copies in use. |
+| One machine is stopped, killed, frozen, unplugged, or cut off from the other machines only. Each is done to the one with the index's primary copy and to the one with Kafka's active controller, and the last three also to the one with the Elasticsearch master. Freezing and unplugging are also done to the one whose broker keeps the offsets of the indexer | Changes made afterwards become searchable while the machine is still away. |
+| Each machine is killed in turn | The same. |
+| A machine is killed, comes back with empty disks, and another one is killed | The same. The alerts for missing nodes fire, and stop. |
+| Two of three Kafka nodes, or two of three Elasticsearch nodes, are killed | Nothing is confirmed. It goes on once they are back. |
+| All six nodes are killed | Nothing is missing once they are back, and catching up takes less time than the outage did. |
+| Only one of the nodes that have a topic runs, with another one that does not have it | Nothing is confirmed until a second node with the topic is back. |
+| The nodes with current copies are killed, and one with an old copy starts | It neither takes writes nor answers reads. |
+| A machine is killed or frozen while an index is built, and stays away for the switch | Both commands succeed, and the old index stays right for as long as its indexer runs. |
+| The Elasticsearch master is killed or frozen while the alias moves back and forth | Every move succeeds. Every node says all the time that the alias points to exactly one of the two indices. |
+| An Elasticsearch node is cut off from the others only, and the alias moves away and back | The reindexer does not believe the old alias on that node. |
+| The same happens while the reconciler waits | It does not compare rows with the old documents on that node. |
+| Each Kafka node is frozen in turn | Changes are searchable within 45 seconds, and Debezium confirms them to Postgres within another 45. |
+| The same, twice, with 15 clients that read as the indexer and `fanout` do | Each reads from all partitions again within 35 seconds, from the brokers that are left. |
+| Debezium is frozen while it holds a change | The reconciler cannot tell, and does not report a difference. |
+
+Searches run all the time and may fail only for a limited time. So does the reconciler, which
+may say that it cannot tell, but never report a difference. The tests with such a load end with
+these checks:
+
+- Some rows are only ever counted up by one. Every single value must be in the topic, in order.
+  A value may come twice, and none may be missing.
+- Every row equals its document, by the test's own comparison and by the reconciler.
+- Both copies of the index hold the same documents and versions. All copies in Kafka are in
+  sync again.
+- No event became a dead letter, and the connector never failed.
 
 ## Benchmarks
 
