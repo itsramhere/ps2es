@@ -1,0 +1,6 @@
+{
+  "database.user": "connect",
+  "database.password": "${file:/secrets/postgres.properties:password}",
+  "database.sslmode": "verify-full",
+  "database.sslrootcert": "/secrets/ca.crt"
+}

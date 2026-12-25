@@ -1,0 +1,37 @@
+# Used after cluster.yml and secure.yml: "make up SECURE=1 CLUSTER=1". The other nodes get what
+# secure.yml gives the first of their kind, with their own secrets.
+name: elastic-sync-cluster-secure
+
+x-elasticsearch-nodes: &nodes
+  ELASTICSEARCH_URL: https://elasticsearch:9200,https://elasticsearch-2:9200,https://elasticsearch-3:9200
+
+services:
+  indexer: { environment: *nodes }
+  indexer-next: { environment: *nodes }
+  reconciler: { environment: *nodes }
+  reindexer: { environment: *nodes }
+
+  kafka-rules:
+    depends_on:
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+
+  kafka-2:
+    extends: { file: secure.yml, service: kafka }
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: kafka-2 } }
+
+  kafka-3:
+    extends: { file: secure.yml, service: kafka }
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: kafka-3 } }
+
+  elasticsearch-2:
+    extends: { file: secure.yml, service: elasticsearch }
+    volumes:
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/certs, read_only: true, volume: { subpath: elasticsearch-2 } }
+
+  elasticsearch-3:
+    extends: { file: secure.yml, service: elasticsearch }
+    volumes:
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/certs, read_only: true, volume: { subpath: elasticsearch-3 } }

@@ -196,6 +196,47 @@ groups:
             node that is not running and start it: "make up", with CLUSTER=1 for the cluster. If all
             are missing, none answers, or those that do have no majority.
 
+      # Only the secure stack has any.
+      - alert: CertificateEndsSoon
+        expr: min by (server) (indexer_certificate_expiry_timestamp_seconds) - time() < 30 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "The certificate of {{ $labels.server }} ends in {{ $value | humanizeDuration }}"
+          description: >-
+            After that nothing can connect to it. Run "deploy/make-secrets.sh --renew" and then
+            "make roll".
+
+      # The first two are silent without BACKUP_DIR.
+      - alert: BackupTooOld
+        expr: time() - backup_last_success_timestamp_seconds > 26 * 3600
+        for: 1h
+        labels: { severity: critical }
+        annotations:
+          summary: There is no backup of the last day
+          description: >-
+            The container "backup" makes one every day and says in its log why it could not. Often the
+            backup directory is full or its mount is gone.
+
+      - alert: LogNotArchived
+        expr: increase(pg_stat_archiver_failed_count[10m]) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Postgres cannot copy its log to the backups
+          description: >-
+            Newer changes could not be restored, and Postgres keeps the log until its own disk is full.
+            The reason is in the log of the container "postgres".
+
+      - alert: BackupNotRunning
+        expr: pg_stat_archiver_archived_count > 0 unless on () up{job="backup"} == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: The daily backup is not running
+          description: >-
+            Postgres archives its log, but nothing makes backups or removes old log, so the backup
+            directory fills up. Start it with "make apps".
+
       - alert: MonitoringSourceDown
         expr: >
           up{job=~"kafka|postgres"} == 0

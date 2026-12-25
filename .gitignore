@@ -1,2 +1,5 @@
 /docs/
 /bench-results.jsonl
+/deploy/secrets/
+/deploy/.env
+/deploy/.restore*

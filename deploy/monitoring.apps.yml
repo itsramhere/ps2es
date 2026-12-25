@@ -1,0 +1,12 @@
+# Used after monitoring.yml when the indexers run in containers. Prometheus finds them by name
+# in the project's network, however many there are.
+services:
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.apps.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+
+  grafana:
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090

@@ -1,22 +1,41 @@
 # Local development stack. Everything is bound to 127.0.0.1 and has no real
-# security: do not expose it.
+# security: do not expose it. secure.yml adds that.
 name: elastic-sync
+
+# Everything comes back after a crash and after the computer has been restarted, but not after
+# "make down". Logs are cut, and a program that takes too much memory cannot stop the others.
+x-lasting: &lasting
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+
+# Our own programs, all from one image. "make apps" starts them.
+x-program: &program
+  <<: *lasting
+  image: elastic-sync:${VERSION:-dev}
+  build:
+    context: ..
+    target: programs
+    args: { VERSION: "${VERSION:-dev}" }
+  profiles: [apps]
+  mem_limit: 512m
+  stop_grace_period: 30s
+x-connections: &connections
+  DATABASE_URL: postgres://postgres:postgres@postgres:5432/catalog?sslmode=disable
+  KAFKA_BROKERS: kafka:19092
+  ELASTICSEARCH_URL: http://elasticsearch:9200
+  GOMEMLIMIT: 400MiB
+# Runs once and is then removed, see "make reconcile".
+x-command: &command
+  <<: *program
+  profiles: [commands]
+  restart: "no"
 
 services:
   postgres:
+    <<: *lasting
     image: postgres:18.7-bookworm
-    command:
-      - postgres
-      - -c
-      - wal_level=logical
-      - -c
-      - max_replication_slots=4
-      - -c
-      - max_wal_senders=4
-      # A dead connector cannot fill the disk. Past this cap the slot is
-      # invalidated, and "make recover" has to repair the index.
-      - -c
-      - max_slot_wal_keep_size=2GB
+    mem_limit: 2g
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -27,6 +46,7 @@ services:
       - postgres-data:/var/lib/postgresql
       # Runs once, when the data volume is empty.
       - ../migrations:/docker-entrypoint-initdb.d:ro
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
     healthcheck:
       # -h forces TCP: the temporary server used during first-time
       # initialisation only listens on the socket.
@@ -36,7 +56,9 @@ services:
       retries: 30
 
   kafka:
+    <<: *lasting
     image: apache/kafka:4.4.0
+    mem_limit: 1536m
     environment:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qg
       KAFKA_NODE_ID: 1
@@ -58,15 +80,18 @@ services:
       - "127.0.0.1:${KAFKA_PORT:-9092}:9092"
     volumes:
       - kafka-data:/var/lib/kafka/data
+      - ./kafka/client.properties:/etc/kafka/client.properties:ro
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:19092 --command-config /etc/kafka/client.properties >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 18
       start_period: 10s
 
   connect:
+    <<: *lasting
     image: quay.io/debezium/connect:3.8.0.Final
+    mem_limit: 2g
     depends_on:
       kafka:
         condition: service_healthy
@@ -101,7 +126,9 @@ services:
       start_period: 15s
 
   elasticsearch:
+    <<: *lasting
     image: docker.elastic.co/elasticsearch/elasticsearch:9.5.9
+    mem_limit: 2g
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
@@ -125,6 +152,36 @@ services:
       timeout: 5s
       retries: 30
       start_period: 15s
+
+  indexer: &indexer
+    <<: *program
+    command: ["indexer", "-index", "${INDEXER_INDEX:-products_v1}", "-metrics", ":9101"]
+    environment: *connections
+    deploy: { replicas: "${INDEXERS:-2}" }
+
+  # Keeps the next index up to date until searches have moved to it.
+  indexer-next:
+    <<: *indexer
+    profiles: [next]
+    command: ["indexer", "-index", "${INDEXER_NEXT_INDEX:-}", "-metrics", ":9101"]
+
+  fanout:
+    <<: *program
+    command: ["fanout"]
+    environment: *connections
+
+  reconciler:
+    <<: *command
+    entrypoint: ["reconciler", "-index", "${INDEXER_INDEX:-products_v1}"]
+    environment: *connections
+
+  reindexer:
+    <<: *command
+    entrypoint: ["reindexer"]
+    environment: *connections
+    # The same path as outside, for "-mapping deploy/mappings/...".
+    working_dir: /work
+    volumes: ["./mappings:/work/deploy/mappings:ro"]
 
 volumes:
   postgres-data:

@@ -3,7 +3,7 @@ datasources:
   - name: Prometheus
     uid: prometheus
     type: prometheus
-    url: http://host.docker.internal:$PROMETHEUS_PORT
+    url: $PROMETHEUS_URL
     isDefault: true
     jsonData:
       timeInterval: 5s

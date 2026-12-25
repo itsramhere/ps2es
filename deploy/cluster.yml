@@ -34,7 +34,17 @@ x-elasticsearch: &elasticsearch
   # The host may not allow as many memory maps as Elasticsearch asks for.
   node.store.allow_mmap: "false"
 
+x-connections: &connections
+  KAFKA_BROKERS: kafka:19092,kafka-2:19092,kafka-3:19092
+  ELASTICSEARCH_URL: http://elasticsearch:9200,http://elasticsearch-2:9200,http://elasticsearch-3:9200
+
 services:
+  indexer: { environment: *connections }
+  indexer-next: { environment: *connections }
+  fanout: { environment: *connections }
+  reconciler: { environment: *connections }
+  reindexer: { environment: *connections }
+
   kafka:
     healthcheck: *kafka-healthcheck
     networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.11" } }
@@ -53,6 +63,7 @@ services:
       - "127.0.0.1:${KAFKA_PORT_2:-9093}:9092"
     volumes: !override
       - kafka-2-data:/var/lib/kafka/data
+      - ./kafka/client.properties:/etc/kafka/client.properties:ro
 
   kafka-3:
     extends: { file: docker-compose.yml, service: kafka }
@@ -66,6 +77,7 @@ services:
       - "127.0.0.1:${KAFKA_PORT_3:-9094}:9092"
     volumes: !override
       - kafka-3-data:/var/lib/kafka/data
+      - ./kafka/client.properties:/etc/kafka/client.properties:ro
 
   connect:
     healthcheck: { start_period: *start-period }

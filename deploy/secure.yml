@@ -1,0 +1,183 @@
+# Encryption, a password or certificate for everybody, and limited accounts. Used on top of
+# docker-compose.yml: "make up SECURE=1". Its volumes are separate from those of the open stack.
+# make-secrets.sh creates the files in secrets/.
+name: elastic-sync-secure
+
+x-depends: &needs-secrets
+  secrets: { condition: service_completed_successfully }
+
+x-kafka: &kafka
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SSL,EXTERNAL:SSL,CONTROLLER:SSL
+  KAFKA_SSL_KEYSTORE_TYPE: PEM
+  KAFKA_SSL_KEYSTORE_LOCATION: /secrets/tls.pem
+  KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+  KAFKA_SSL_TRUSTSTORE_LOCATION: /secrets/ca.crt
+  # Everybody shows a certificate, and its common name is the name of the user.
+  KAFKA_SSL_CLIENT_AUTH: required
+  KAFKA_SSL_PRINCIPAL_MAPPING_RULES: RULE:^CN=([^,]+).*$$/$$1/
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+  KAFKA_SUPER_USERS: User:admin;User:kafka;User:kafka-2;User:kafka-3
+
+x-elasticsearch: &elasticsearch
+  xpack.security.enabled: "true"
+  xpack.security.http.ssl.enabled: "true"
+  xpack.security.http.ssl.key: certs/tls.key
+  xpack.security.http.ssl.certificate: certs/tls.crt
+  # Nodes find each other by address, which is not in the certificates. Only nodes have one of
+  # this authority.
+  xpack.security.transport.ssl.enabled: "true"
+  xpack.security.transport.ssl.verification_mode: certificate
+  xpack.security.transport.ssl.client_authentication: required
+  xpack.security.transport.ssl.key: certs/nodes.key
+  xpack.security.transport.ssl.certificate: certs/nodes.crt
+  xpack.security.transport.ssl.certificate_authorities: certs/nodes-ca.crt
+  # The users are in files. Those in an index could not log in while it is not available.
+  xpack.security.authc.reserved_realm.enabled: "false"
+  xpack.security.authc.realms.file.file1.order: "0"
+  xpack.security.authc.realms.native.native1.order: "1"
+  xpack.security.authc.realms.native.native1.enabled: "false"
+
+x-program: &program
+  PGPASSFILE: /secrets/pgpass
+  KAFKA_CA_FILE: /secrets/ca.crt
+  KAFKA_CERT_FILE: /secrets/tls.crt
+  KAFKA_KEY_FILE: /secrets/tls.key
+
+x-once: &once
+  mem_limit: 512m
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+
+services:
+  # Hands every other container a copy of its own secrets, owned by the user that it runs as.
+  # Postgres refuses a key that belongs to somebody else.
+  secrets:
+    <<: *once
+    image: postgres:18.7-bookworm
+    user: root
+    network_mode: none
+    entrypoint: ["bash", "/hand-out-secrets.sh"]
+    volumes:
+      - ./hand-out-secrets.sh:/hand-out-secrets.sh:ro
+      - ./secrets:/from:ro
+      - secrets:/to
+
+  postgres:
+    depends_on: *needs-secrets
+    environment:
+      POSTGRES_PASSWORD: !reset null
+      POSTGRES_PASSWORD_FILE: /secrets/password
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: postgres } }
+      - ./postgres/secure.conf:/etc/postgresql/secure.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+
+  kafka:
+    depends_on: *needs-secrets
+    environment: *kafka
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: kafka } }
+      - ./kafka/client.secure.properties:/etc/kafka/client.properties:ro
+
+  # Kafka Connect stops for good when it may not read its topics, so the rules come first.
+  kafka-rules:
+    <<: *once
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["bash", "/etc/kafka/deploy/apply-rules.sh", "kafka:19092", "/etc/kafka/deploy/rules.txt"]
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: kafka } }
+      - ./kafka:/etc/kafka/deploy:ro
+      - ./kafka/client.secure.properties:/etc/kafka/client.properties:ro
+
+  connect:
+    depends_on:
+      secrets: { condition: service_completed_successfully }
+      kafka-rules: { condition: service_completed_successfully }
+    environment:
+      # Whoever reaches this interface can read and change everything, and it knows no logins.
+      # REST_HOST_NAME has no effect.
+      CONNECT_LISTENERS: http://127.0.0.1:8083
+      CONNECT_SECURITY_PROTOCOL: SSL
+      CONNECT_SSL_KEYSTORE_TYPE: PEM
+      CONNECT_SSL_KEYSTORE_LOCATION: /secrets/tls.pem
+      CONNECT_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_SSL_TRUSTSTORE_LOCATION: /secrets/ca.crt
+      CONNECT_PRODUCER_SECURITY_PROTOCOL: SSL
+      CONNECT_PRODUCER_SSL_KEYSTORE_TYPE: PEM
+      CONNECT_PRODUCER_SSL_KEYSTORE_LOCATION: /secrets/tls.pem
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_LOCATION: /secrets/ca.crt
+      # Lets the connector take its password from a file, so that nobody reads it here.
+      CONNECT_CONFIG_PROVIDERS: file
+      CONNECT_CONFIG_PROVIDERS_FILE_CLASS: org.apache.kafka.common.config.provider.FileConfigProvider
+      CONNECT_CONFIG_PROVIDERS_FILE_PARAM_ALLOWED_PATHS: /secrets
+    ports: !reset []
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: connect } }
+
+  elasticsearch:
+    depends_on: *needs-secrets
+    environment: *elasticsearch
+    volumes:
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/certs, read_only: true, volume: { subpath: elasticsearch } }
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users, read_only: true, volume: { subpath: elasticsearch/users } }
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users_roles, read_only: true, volume: { subpath: elasticsearch/users_roles } }
+      - ./elasticsearch-roles.yml:/usr/share/elasticsearch/config/roles.yml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-K", "config/certs/curlrc", "https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s"]
+
+  indexer:
+    environment:
+      <<: *program
+      DATABASE_URL: postgres://indexer@postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      ELASTICSEARCH_URL: https://elasticsearch:9200
+      ELASTICSEARCH_CA_FILE: /secrets/ca.crt
+      ELASTICSEARCH_USER: indexer
+      ELASTICSEARCH_PASSWORD_FILE: /secrets/elasticsearch-password
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: indexer } }
+
+  indexer-next:
+    environment:
+      <<: *program
+      DATABASE_URL: postgres://indexer@postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      ELASTICSEARCH_URL: https://elasticsearch:9200
+      ELASTICSEARCH_CA_FILE: /secrets/ca.crt
+      ELASTICSEARCH_USER: indexer
+      ELASTICSEARCH_PASSWORD_FILE: /secrets/elasticsearch-password
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: indexer } }
+
+  fanout:
+    environment:
+      <<: *program
+      DATABASE_URL: postgres://fanout@postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: fanout } }
+
+  reconciler:
+    environment:
+      <<: *program
+      DATABASE_URL: postgres://reconciler@postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      ELASTICSEARCH_URL: https://elasticsearch:9200
+      ELASTICSEARCH_CA_FILE: /secrets/ca.crt
+      ELASTICSEARCH_USER: reconciler
+      ELASTICSEARCH_PASSWORD_FILE: /secrets/elasticsearch-password
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: reconciler } }
+
+  reindexer:
+    environment:
+      <<: *program
+      DATABASE_URL: postgres://reindexer@postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      ELASTICSEARCH_URL: https://elasticsearch:9200
+      ELASTICSEARCH_CA_FILE: /secrets/ca.crt
+      ELASTICSEARCH_USER: reindexer
+      ELASTICSEARCH_PASSWORD_FILE: /secrets/elasticsearch-password
+    volumes:
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: reindexer } }
+
+volumes:
+  secrets:

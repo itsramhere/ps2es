@@ -1,0 +1,21 @@
+# Used after monitoring.yml with SECURE=1. The exporters have accounts that can only look.
+services:
+  kafka-exporter:
+    entrypoint:
+      - /bin/kafka_exporter
+      - --tls.enabled
+      - --tls.ca-file=/secrets/ca.crt
+      - --tls.cert-file=/secrets/tls.crt
+      - --tls.key-file=/secrets/tls.key
+    user: "65534"
+    volumes: &secrets
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: monitoring } }
+
+  postgres-exporter:
+    user: "65534"
+    environment:
+      DATA_SOURCE_URI: postgres:5432/catalog?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      DATA_SOURCE_USER: monitoring
+      DATA_SOURCE_PASS: !reset null
+      DATA_SOURCE_PASS_FILE: /secrets/postgres-password
+    volumes: *secrets

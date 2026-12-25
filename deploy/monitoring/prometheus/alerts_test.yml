@@ -351,3 +351,53 @@ tests:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 5m
         exp_samples: [{ labels: '{alertname="ElasticsearchNodeMissing"}', value: 1 }]
+
+  - name: one certificate ends soon
+    interval: 1h
+    input_series:
+      - { series: 'indexer_certificate_expiry_timestamp_seconds{index="products_v1", instance="i", server="kafka"}', values: "2595600x3" } # 30 days and an hour
+      - { series: 'indexer_certificate_expiry_timestamp_seconds{index="products_v1", instance="i", server="postgres"}', values: "9000000x3" }
+    promql_expr_test:
+      - expr: count by (alertname, server) (ALERTS{alertstate="firing"})
+        eval_time: 1h
+        exp_samples: []
+      - expr: count by (alertname, server) (ALERTS{alertstate="firing", alertname="CertificateEndsSoon"})
+        eval_time: 2h
+        exp_samples: [{ labels: '{alertname="CertificateEndsSoon", server="kafka"}', value: 1 }]
+
+  - name: the backups stop
+    interval: 5m
+    input_series:
+      - { series: 'up{job="backup", instance="b"}', values: "1x360" }
+      - { series: 'backup_last_success_timestamp_seconds{job="backup", instance="b"}', values: "0x360" }
+      - { series: 'pg_stat_archiver_archived_count{instance="p"}', values: "1+60x360" }
+      - { series: 'pg_stat_archiver_failed_count{instance="p"}', values: "0x360" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing", alertname=~"Backup.*|LogNotArchived"})
+        eval_time: 26h
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing", alertname=~"Backup.*|LogNotArchived"})
+        eval_time: 29h
+        exp_samples: [{ labels: '{alertname="BackupTooOld"}', value: 1 }]
+
+  - name: the log cannot be archived and the backup is gone
+    interval: 1m
+    input_series:
+      - { series: 'pg_stat_archiver_archived_count{instance="p"}', values: "9x40" }
+      - { series: 'pg_stat_archiver_failed_count{instance="p"}', values: "0x5 1+3x30" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing", alertname=~"Backup.*|LogNotArchived"})
+        eval_time: 20m
+        exp_samples:
+          - { labels: '{alertname="BackupNotRunning"}', value: 1 }
+          - { labels: '{alertname="LogNotArchived"}', value: 1 }
+
+  - name: no backups are set up
+    interval: 1m
+    input_series:
+      - { series: 'pg_stat_archiver_archived_count{instance="p"}', values: "0x40" }
+      - { series: 'pg_stat_archiver_failed_count{instance="p"}', values: "0x40" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertname=~"Backup.*|LogNotArchived"})
+        eval_time: 30m
+        exp_samples: []

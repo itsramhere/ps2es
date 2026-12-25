@@ -1,0 +1,6 @@
+# The big version of Postgres before the present one, for "make upgrade-test". Its image keeps
+# the data elsewhere unless told.
+services:
+  postgres:
+    image: postgres:17-bookworm
+    environment: { PGDATA: /var/lib/postgresql/17/docker }

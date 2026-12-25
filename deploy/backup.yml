@@ -1,0 +1,48 @@
+# Backups of Postgres, used after secure.yml when BACKUP_DIR is set. The directory must be on
+# another machine, for example a network mount: a copy on this one is lost together with it.
+# Kafka and Elasticsearch are not backed up, because Postgres has everything that is in them.
+# deploy/secrets is not in the backup either and needs a safe copy of its own.
+x-backup-dir: &backup-dir
+  type: bind
+  source: ${BACKUP_DIR:?}
+  target: /backup
+
+services:
+  # Only the owner may read the backups. A network mount can forbid the change of owner; then
+  # the directory has to be writable for user 999 already.
+  backup-dir:
+    image: postgres:18.7-bookworm
+    user: root
+    network_mode: none
+    mem_limit: 256m
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+    entrypoint: ["bash", "-c", "chown 999:999 /backup && chmod 700 /backup || setpriv --reuid=999 --clear-groups test -w /backup"]
+    volumes: [*backup-dir]
+
+  postgres:
+    depends_on:
+      backup-dir: { condition: service_completed_successfully }
+    volumes:
+      - *backup-dir
+      - ./postgres/archive.conf:/etc/postgresql/archive.conf:ro
+      - ./postgres/archive-wal.sh:/usr/local/bin/archive-wal.sh:ro
+      - ./postgres/restore-data.sh:/usr/local/bin/restore-data.sh:ro
+
+  backup:
+    image: elastic-sync-backup:${VERSION:-dev}
+    build:
+      context: ..
+      target: backup
+      args: { VERSION: "${VERSION:-dev}" }
+    profiles: [apps]
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+    stop_grace_period: 30s
+    command: ["-keep", "${BACKUP_KEEP:-7}"]
+    environment:
+      DATABASE_URL: postgres://backup@postgres:5432/?sslmode=verify-full&sslrootcert=/secrets/ca.crt
+      PGPASSFILE: /secrets/pgpass
+    volumes:
+      - *backup-dir
+      - { type: volume, source: secrets, target: /secrets, read_only: true, volume: { subpath: backup } }

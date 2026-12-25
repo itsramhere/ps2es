@@ -26,16 +26,27 @@ DLQ_TOPIC=$TOPIC.dlq
 HEARTBEAT_TOPIC=__debezium-heartbeat.cdc
 CONNECTOR=products-connector
 SLOT=debezium_products
-CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
 TIMEOUT_SECONDS=120
 DAY_MS=86400000
 DLQ_RETENTION_DAYS=${DLQ_RETENTION_DAYS:-30}
 
 export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}"
 compose() { docker compose "$@"; }
-kafka_configs() { compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:19092 "$@"; }
-postgres() { compose exec -T postgres psql -U postgres -d catalog -v ON_ERROR_STOP=1 "$@"; }
-kafka_topics() { compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 "$@"; }
+kafka_tool() { compose exec -T kafka "/opt/kafka/bin/$1" --bootstrap-server localhost:19092 --command-config /etc/kafka/client.properties "${@:2}"; }
+kafka_configs() { kafka_tool kafka-configs.sh "$@"; }
+kafka_topics() { kafka_tool kafka-topics.sh "$@"; }
+postgres() { compose exec -T -u postgres postgres psql -d catalog -v ON_ERROR_STOP=1 "$@"; }
+
+# Kafka Connect knows no logins, so in the secure stack only its own container reaches it.
+if [[ -n "${SECURE:-}" ]]; then
+    CONNECT_URL=http://127.0.0.1:8083
+    connect_curl() { compose exec -T connect curl "$@"; }
+    connector_settings() { jq -s 'add' connector.json connector.secure.json; }
+else
+    CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
+    connect_curl() { curl "$@"; }
+    connector_settings() { cat connector.json; }
+fi
 
 # good, lost if Postgres has dropped log that Debezium had not read, or missing.
 slot_state() {
@@ -44,12 +55,12 @@ slot_state() {
 }
 
 # connector METHOD PATH [CURL OPTION...] sends one request about the connector.
-connector() { curl -fsS -X "$1" "$CONNECT_URL/connectors/$CONNECTOR/$2" "${@:3}"; }
+connector() { connect_curl -fsS -X "$1" "$CONNECT_URL/connectors/$CONNECTOR/$2" "${@:3}"; }
 
 # about PATH prints what Connect says about the connector, {} if there is none.
 about() {
     local answer
-    answer=$(curl -sS -w '\n%{http_code}' "$CONNECT_URL/connectors/$CONNECTOR/$1") || return
+    answer=$(connect_curl -sS -w '\n%{http_code}' "$CONNECT_URL/connectors/$CONNECTOR/$1") || return
     case "${answer##*$'\n'}" in
     200) echo "${answer%$'\n'*}" ;;
     404) echo '{}' ;;
@@ -128,7 +139,7 @@ replace_slot() {
     if [[ "$state" != missing ]]; then
         connector DELETE offsets >/dev/null
     fi
-    jq '."snapshot.mode" = "no_data"' connector.json | configure
+    connector_settings | jq '."snapshot.mode" = "no_data"' | configure
 }
 
 # Going on would hide that changes are missing. A first start has neither slot nor offsets.
@@ -180,6 +191,15 @@ for migration in ../migrations/002_heartbeat.sql ../migrations/003_categories_br
     postgres -q <"$migration"
 done
 
+if [[ -n "${SECURE:-}" ]]; then
+    {
+        for account in postgres connect indexer fanout reconciler reindexer monitoring backup; do
+            echo "\\set $account '$(<"secrets/passwords/postgres-$account")'"
+        done
+        cat postgres/accounts.sql
+    } | postgres -q
+fi
+
 if [[ -n "$RECOVER" ]]; then
     if [[ "$slot" != good ]]; then
         echo "replication slot $SLOT is $slot, replacing it"
@@ -196,7 +216,7 @@ if [[ -n "$RECOVER" ]]; then
     fi
 fi
 
-configure <connector.json
+connector_settings | configure
 start_connector
 wait_until "connector streaming" is_streaming
 echo "connector $CONNECTOR is RUNNING and streaming into ${CHANGE_TOPICS[*]} ($PARTITIONS partitions each)"

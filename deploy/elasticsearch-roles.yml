@@ -1,0 +1,30 @@
+# What each program may do in Elasticsearch, with "make up SECURE=1". Nobody but the admin
+# can delete an index. make-secrets.sh creates the users.
+indexer:
+  cluster: [monitor]
+  indices:
+    - names: ["products*"]
+      privileges: [create_index, view_index_metadata, read, index, maintenance, "indices:admin/aliases"]
+
+# The same as the indexer. Elasticsearch drops a role that is a YAML alias.
+reindexer:
+  cluster: [monitor]
+  indices:
+    - names: ["products*"]
+      privileges: [create_index, view_index_metadata, read, index, maintenance, "indices:admin/aliases"]
+
+reconciler:
+  cluster: [monitor]
+  indices:
+    - names: ["products*"]
+      privileges: [view_index_metadata, read, index, maintenance]
+
+# For whatever searches products. It sees them only through the alias, which hides deleted ones.
+search:
+  indices:
+    - names: [products_read]
+      privileges: [read]
+
+# Asks only whether the cluster is healthy.
+monitoring:
+  cluster: [monitor]

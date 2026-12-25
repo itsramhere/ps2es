@@ -1,0 +1,27 @@
+# What each program may do in Kafka, with "make up SECURE=1". Everything else is refused.
+# apply-rules.sh makes Kafka's rules the same as these.
+#
+# program    operation        kind   match     name
+connect      Write            TOPIC  LITERAL   cdc.public.products
+connect      Write            TOPIC  LITERAL   cdc.public.categories
+connect      Write            TOPIC  LITERAL   cdc.public.brands
+connect      Write            TOPIC  LITERAL   __debezium-heartbeat.cdc
+connect      All              TOPIC  PREFIXED  connect-
+connect      Read             GROUP  LITERAL   elastic-sync
+indexer      Read             TOPIC  LITERAL   cdc.public.products
+indexer      Write            TOPIC  LITERAL   cdc.public.products.dlq
+indexer      Read             GROUP  PREFIXED  indexer-
+fanout       Read             TOPIC  LITERAL   cdc.public.categories
+fanout       Read             TOPIC  LITERAL   cdc.public.brands
+fanout       Write            TOPIC  LITERAL   cdc.public.products.dlq
+fanout       Read             GROUP  LITERAL   fanout
+reconciler   Describe         TOPIC  PREFIXED  cdc.public.
+reconciler   Describe         GROUP  PREFIXED  indexer-
+reconciler   Describe         GROUP  LITERAL   fanout
+reindexer    Describe         TOPIC  PREFIXED  cdc.public.
+reindexer    Read             TOPIC  LITERAL   cdc.public.products
+reindexer    Read             GROUP  PREFIXED  indexer-
+reindexer    Describe         GROUP  LITERAL   fanout
+monitoring   Describe         TOPIC  PREFIXED  cdc.public.
+monitoring   Describe         GROUP  PREFIXED  indexer-
+monitoring   Describe         GROUP  LITERAL   fanout

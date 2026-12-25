@@ -1,0 +1,32 @@
+# For indexers in containers, see monitoring.apps.yml.
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: indexer
+    dns_sd_configs:
+      - names: [indexer, indexer-next]
+        type: A
+        port: 9101
+        refresh_interval: 5s
+
+  # Only there with BACKUP_DIR.
+  - job_name: backup
+    dns_sd_configs:
+      - names: [backup]
+        type: A
+        port: 9105
+        refresh_interval: 5s

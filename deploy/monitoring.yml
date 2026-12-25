@@ -1,33 +1,42 @@
 # Prometheus and Grafana for the stack in docker-compose.yml, whose project and
 # network they share. "make monitoring" starts them.
 #
-# The indexers run on the host, so Prometheus reaches everything through ports on
+# Indexers that "make index" starts run on the host, so Prometheus reaches everything through ports on
 # host.docker.internal. On Linux that needs monitoring.linux.yml as well.
+# For indexers in containers, monitoring.apps.yml replaces all this.
+
+x-lasting: &lasting
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
 
 services:
+  # It exits if Kafka is not there when it starts, and is then started again.
   kafka-exporter:
+    <<: *lasting
     image: danielqsj/kafka-exporter:v1.12.0
+    mem_limit: 256m
     command:
       - --kafka.server=kafka:19092
       - --topic.filter=^cdc[.]public[.](products([.]dlq)?|categories|brands)$$
       - --group.filter=^(indexer-|fanout$$)
-    # It exits if Kafka is not there when it starts.
-    restart: unless-stopped
     ports:
       - "127.0.0.1:9308:9308"
 
   postgres-exporter:
+    <<: *lasting
     image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    mem_limit: 256m
     environment:
       DATA_SOURCE_URI: postgres:5432/catalog?sslmode=disable
       DATA_SOURCE_USER: postgres
       DATA_SOURCE_PASS: postgres
-    restart: unless-stopped
     ports:
       - "127.0.0.1:9187:9187"
 
   prometheus:
+    <<: *lasting
     image: quay.io/prometheus/prometheus:v3.17.0
+    mem_limit: 1g
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -44,7 +53,9 @@ services:
       retries: 20
 
   grafana:
+    <<: *lasting
     image: grafana/grafana:13.4.1
+    mem_limit: 512m
     environment:
       # Everybody who can reach the port may look. Nobody can log in: the
       # dashboard comes from a file.
@@ -59,7 +70,7 @@ services:
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
       GF_NEWS_NEWS_FEED_ENABLED: "false"
-      PROMETHEUS_PORT: ${PROMETHEUS_PORT:-9090}
+      PROMETHEUS_URL: http://host.docker.internal:${PROMETHEUS_PORT:-9090}
     ports:
       - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     volumes:
