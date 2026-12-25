@@ -28,6 +28,8 @@ CONNECTOR=products-connector
 SLOT=debezium_products
 CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
 TIMEOUT_SECONDS=120
+DAY_MS=86400000
+DLQ_RETENTION_DAYS=${DLQ_RETENTION_DAYS:-30}
 
 export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}"
 compose() { docker compose "$@"; }
@@ -154,16 +156,20 @@ for topic in "${CHANGE_TOPICS[@]}"; do
         exit 1
     fi
 
-    # Events are kept for ever: an indexer without offsets fills its index by
-    # replaying the whole topic, so an expired event would be a missing change.
-    # The same holds for a fanout that was away for long.
-    kafka_configs --alter --topic "$topic" --add-config retention.ms=-1
+    # No event expires, because an indexer without offsets fills its index by replaying
+    # the topic, and a fanout may be away for long. But of each row only the latest event is
+    # kept, once the others are a day old. It holds the whole row, and a delete is an
+    # event too, so that is enough. Kafka never removes from the file it writes to, so it
+    # begins a new one every day.
+    kafka_configs --alter --topic "$topic" \
+        --add-config cleanup.policy=compact,min.compaction.lag.ms="$DAY_MS",segment.ms="$DAY_MS"
 done
 
 # A dead letter is a whole event plus headers, so it may be larger than the
 # largest event.
 kafka_topics --create --if-not-exists --topic "$DLQ_TOPIC" --partitions 1
-kafka_configs --alter --topic "$DLQ_TOPIC" --add-config retention.ms=-1,max.message.bytes=2097152
+kafka_configs --alter --topic "$DLQ_TOPIC" \
+    --add-config retention.ms=$((DLQ_RETENTION_DAYS * DAY_MS)),max.message.bytes=2097152
 
 # Debezium sends its heartbeats to a topic of its own, never to the change topic.
 # Nobody reads them.
