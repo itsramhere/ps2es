@@ -45,8 +45,8 @@ groups:
           summary: Debezium is not reading the replication slot
           description: >-
             Changes no longer reach Kafka, and Postgres keeps its log until they do. Past 2 GB the
-            slot is lost. Look at "docker compose -f deploy/docker-compose.yml logs connect", then
-            run "make up", which restarts a failed connector.
+            slot is lost. Look at the log of the container "connect", then run "make up", which
+            restarts a failed connector.
 
       - alert: ReplicationSlotFillingUp
         expr: >
@@ -170,6 +170,32 @@ groups:
             compare the two delay panels. If the commit-to-indexed delay is high too, look at the lag. If
             only this one is, Elasticsearch is slow to refresh or to search.
 
+      # The internal topics are not among the exporter's, but a missing broker shows in
+      # these as well: each of them has a copy on every node of the cluster.
+      - alert: KafkaCopiesMissing
+        expr: >
+          count(kafka_topic_partition_in_sync_replica < on (topic, partition, instance) kafka_topic_partition_replicas) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} partitions have fewer copies than they should"
+          description: >-
+            Everything goes on, but losing another node now would stop it. Look for the Kafka node
+            that is not running, start it with "make up CLUSTER=1", and wait until it has caught up.
+
+      # Not taken from the cluster's status, which is green again as soon as the nodes that
+      # are left have made new copies.
+      - alert: ElasticsearchNodeMissing
+        expr: max(indexer_elasticsearch_nodes_configured - indexer_elasticsearch_nodes) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} Elasticsearch nodes are missing"
+          description: >-
+            With a cluster everything goes on, but losing another node now would stop it. Look for the
+            node that is not running and start it: "make up", with CLUSTER=1 for the cluster. If all
+            are missing, none answers, or those that do have no majority.
+
       - alert: MonitoringSourceDown
         expr: >
           up{job=~"kafka|postgres"} == 0
@@ -180,5 +206,5 @@ groups:
         annotations:
           summary: No metrics from {{ $labels.job }}
           description: >-
-            The other alerts cannot see this part. Check with "docker compose -f
-            deploy/docker-compose.yml ps" that {{ $labels.job }} itself runs, then run "make monitoring".
+            The other alerts cannot see this part. Check with "docker ps" that {{ $labels.job }} itself
+            runs, then run "make monitoring".

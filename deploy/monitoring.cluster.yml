@@ -1,0 +1,10 @@
+# Used after monitoring.yml for the cluster. With one broker's address, the exporter could
+# not start while that one is away.
+services:
+  kafka-exporter:
+    command:
+      - --kafka.server=kafka:19092
+      - --kafka.server=kafka-2:19092
+      - --kafka.server=kafka-3:19092
+      - --topic.filter=^cdc[.]public[.](products([.]dlq)?|categories|brands)$$
+      - --group.filter=^(indexer-|fanout$$)

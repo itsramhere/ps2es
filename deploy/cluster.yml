@@ -1,0 +1,136 @@
+# Three Kafka and three Elasticsearch nodes in place of one of each, used together with
+# docker-compose.yml: "make up CLUSTER=1". Any one node of each can go away, and the rest
+# go on without it. Its volumes are separate from those of the small stack.
+name: elastic-sync-cluster
+
+x-kafka: &kafka
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+  # A write counts once two nodes have it. A node that lacks such a write never leads.
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+
+# Seven Java programs start at the same time, which takes minutes on a busy computer. No
+# container counts as unhealthy before this is over, and each is healthy after its first
+# good check.
+x-start-period: &start-period 600s
+
+# Each check starts a Java program and takes seconds of CPU time. Three nodes that check
+# every 10 seconds would use up a whole core.
+x-kafka-healthcheck: &kafka-healthcheck
+  interval: 60s
+  timeout: 30s
+  start_period: *start-period
+  start_interval: 5s
+
+x-elasticsearch: &elasticsearch
+  discovery.type: multi-node
+  cluster.name: elastic-sync
+  discovery.seed_hosts: elasticsearch,elasticsearch-2,elasticsearch-3
+  cluster.initial_master_nodes: elasticsearch,elasticsearch-2,elasticsearch-3
+  # The host may not allow as many memory maps as Elasticsearch asks for.
+  node.store.allow_mmap: "false"
+
+services:
+  kafka:
+    healthcheck: *kafka-healthcheck
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.11" } }
+    environment:
+      <<: *kafka
+
+  kafka-2:
+    extends: { file: docker-compose.yml, service: kafka }
+    healthcheck: *kafka-healthcheck
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.12" } }
+    environment:
+      <<: *kafka
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:19092,EXTERNAL://localhost:${KAFKA_PORT_2:-9093}
+    ports: !override
+      - "127.0.0.1:${KAFKA_PORT_2:-9093}:9092"
+    volumes: !override
+      - kafka-2-data:/var/lib/kafka/data
+
+  kafka-3:
+    extends: { file: docker-compose.yml, service: kafka }
+    healthcheck: *kafka-healthcheck
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.13" } }
+    environment:
+      <<: *kafka
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:19092,EXTERNAL://localhost:${KAFKA_PORT_3:-9094}
+    ports: !override
+      - "127.0.0.1:${KAFKA_PORT_3:-9094}:9092"
+    volumes: !override
+      - kafka-3-data:/var/lib/kafka/data
+
+  connect:
+    healthcheck: { start_period: *start-period }
+    depends_on:
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: kafka:19092,kafka-2:19092,kafka-3:19092
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      # A broker that is frozen or cut off never answers. Before each confirmation to
+      # Postgres, Debezium has Connect ask every broker how far the offsets topic goes, and
+      # sends no changes meanwhile. With the defaults of 30 and 60 s, one frozen broker
+      # stopped all changes for over a minute. The brokers replace a silent one after 9 s.
+      CONNECT_REQUEST_TIMEOUT_MS: 10000
+      CONNECT_PRODUCER_REQUEST_TIMEOUT_MS: 10000
+      CONNECT_DEFAULT_API_TIMEOUT_MS: 15000
+      # The default of 16 kB holds two or three events, and each partition has only one batch
+      # on its way at a time. That is too slow when a second node has to confirm each batch.
+      CONNECT_PRODUCER_BATCH_SIZE: 262144
+
+  elasticsearch:
+    healthcheck: { start_period: *start-period }
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.21" } }
+    environment:
+      <<: *elasticsearch
+      node.name: elasticsearch
+
+  elasticsearch-2:
+    extends: { file: docker-compose.yml, service: elasticsearch }
+    healthcheck: { start_period: *start-period }
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.22" } }
+    environment:
+      <<: *elasticsearch
+      node.name: elasticsearch-2
+    ports: !override
+      - "127.0.0.1:${ELASTICSEARCH_PORT_2:-9201}:9200"
+    volumes: !override
+      - elasticsearch-2-data:/usr/share/elasticsearch/data
+
+  elasticsearch-3:
+    extends: { file: docker-compose.yml, service: elasticsearch }
+    healthcheck: { start_period: *start-period }
+    networks: { default: { ipv4_address: "${CLUSTER_SUBNET:-172.30.98}.23" } }
+    environment:
+      <<: *elasticsearch
+      node.name: elasticsearch-3
+    ports: !override
+      - "127.0.0.1:${ELASTICSEARCH_PORT_3:-9202}:9200"
+    volumes: !override
+      - elasticsearch-3-data:/usr/share/elasticsearch/data
+
+# Every node keeps its address, as a real machine does. Docker gives a container that starts
+# the lowest free one, so two nodes that were away together could swap theirs. Kafka does not
+# notice that it talks to another broker than it means to. It would stay cut off, silently.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${CLUSTER_SUBNET:-172.30.98}.0/24
+          ip_range: ${CLUSTER_SUBNET:-172.30.98}.128/25 # for all others
+
+volumes:
+  kafka-2-data:
+  kafka-3-data:
+  elasticsearch-2-data:
+  elasticsearch-3-data:

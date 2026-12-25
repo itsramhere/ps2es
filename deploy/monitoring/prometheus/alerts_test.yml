@@ -21,6 +21,11 @@ tests:
       - &no_letters { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products.dlq", partition="0"}', values: "3x120" }
       - &end { series: 'kafka_topic_partition_current_offset{topic="cdc.public.products", partition="0"}', values: "5000x120" }
       - &committed { series: 'kafka_consumergroup_current_offset{consumergroup="indexer-products_v1", topic="cdc.public.products", partition="0"}', values: "5000x120" }
+      - &copies { series: 'kafka_topic_partition_in_sync_replica{topic="cdc.public.products", partition="0", instance="k"}', values: "1x120" }
+      - &replicas { series: 'kafka_topic_partition_replicas{topic="cdc.public.products", partition="0", instance="k"}', values: "1x120" }
+      # An indexer does not know the number of nodes before its first look.
+      - { series: 'indexer_elasticsearch_nodes{index="products_v1", instance="i"}', values: "NaN 1x119" }
+      - { series: 'indexer_elasticsearch_nodes_configured{index="products_v1", instance="i"}', values: "1x120" }
       - &member { series: 'kafka_consumergroup_members{consumergroup="indexer-products_v1"}', values: "1x120" }
       # Between changes of names, fanout need not run.
       - &categories { series: 'kafka_topic_partition_current_offset{topic="cdc.public.categories", partition="0"}', values: "7x120" }
@@ -295,3 +300,54 @@ tests:
       - expr: count by (alertname, job) (ALERTS{alertstate="firing"})
         eval_time: 5m
         exp_samples: [{ labels: '{alertname="MonitoringSourceDown", job="kafka"}', value: 1 }]
+
+  - name: a node restarts within a minute, and nobody need look
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_in_sync_replica{topic="cdc.public.products", partition="0", instance="k"}', values: "3x4 2x3 3x40" }
+      - &three_replicas { series: 'kafka_topic_partition_replicas{topic="cdc.public.products", partition="0", instance="k"}', values: "3x120" }
+      - { series: 'indexer_elasticsearch_nodes{index="products_v1", instance="i"}', values: "3x4 2x3 3x40" }
+      - &three_nodes { series: 'indexer_elasticsearch_nodes_configured{index="products_v1", instance="i"}', values: "3x120" }
+    promql_expr_test: *silent
+
+  - name: a cluster loses one node of each kind
+    interval: 15s
+    input_series:
+      - { series: 'kafka_topic_partition_in_sync_replica{topic="cdc.public.products", partition="0", instance="k"}', values: "3x4 2x40 3x40" }
+      - *three_replicas
+      - { series: 'kafka_topic_partition_in_sync_replica{topic="cdc.public.products", partition="1", instance="k"}', values: "3x4 2x40 3x40" }
+      - { series: 'kafka_topic_partition_replicas{topic="cdc.public.products", partition="1", instance="k"}', values: "3x120" }
+      # The second indexer was given one address only, and cannot miss a node.
+      - { series: 'indexer_elasticsearch_nodes{index="products_v1", instance="i"}', values: "3x4 2x40 3x40" }
+      - *three_nodes
+      - { series: 'indexer_elasticsearch_nodes{index="products_v2", instance="j"}', values: "3x4 2x40 3x40" }
+      - { series: 'indexer_elasticsearch_nodes_configured{index="products_v2", instance="j"}', values: "1x120" }
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 5m
+        exp_samples:
+          - { labels: 'ALERTS{alertname="KafkaCopiesMissing", alertstate="firing", severity="warning"}', value: 1 }
+          - { labels: 'ALERTS{alertname="ElasticsearchNodeMissing", alertstate="firing", severity="warning"}', value: 1 }
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 12m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: KafkaCopiesMissing
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: 2 partitions have fewer copies than they should
+              description: >-
+                Everything goes on, but losing another node now would stop it. Look for the Kafka node
+                that is not running, start it with "make up CLUSTER=1", and wait until it has caught up.
+
+  - name: no node of Elasticsearch answers
+    interval: 15s
+    input_series:
+      - { series: 'indexer_elasticsearch_nodes{index="products_v1", instance="i"}', values: "1x4 0x40" }
+      - { series: 'indexer_elasticsearch_nodes_configured{index="products_v1", instance="i"}', values: "1x120" }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 5m
+        exp_samples: [{ labels: '{alertname="ElasticsearchNodeMissing"}', value: 1 }]

@@ -3,7 +3,6 @@
 #
 # The indexers run on the host, so Prometheus reaches everything through ports on
 # host.docker.internal. On Linux that needs monitoring.linux.yml as well.
-name: elastic-sync
 
 services:
   kafka-exporter:

@@ -29,7 +29,8 @@ SLOT=debezium_products
 CONNECT_URL="http://127.0.0.1:${CONNECT_PORT:-8083}"
 TIMEOUT_SECONDS=120
 
-compose() { docker compose -f docker-compose.yml "$@"; }
+export COMPOSE_FILE="${COMPOSE_FILE:-$PWD/docker-compose.yml}"
+compose() { docker compose "$@"; }
 kafka_configs() { compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:19092 "$@"; }
 postgres() { compose exec -T postgres psql -U postgres -d catalog -v ON_ERROR_STOP=1 "$@"; }
 kafka_topics() { compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:19092 "$@"; }
@@ -143,9 +144,10 @@ fi
 
 # The topics are created here, not by auto-creation, so the partition count is
 # fixed before the first event. Changing it later would move keys between
-# partitions and break per-row ordering.
+# partitions and break per-row ordering. The number of copies is the brokers' default:
+# one, or three in the cluster.
 for topic in "${CHANGE_TOPICS[@]}"; do
-    kafka_topics --create --if-not-exists --topic "$topic" --partitions "$PARTITIONS" --replication-factor 1
+    kafka_topics --create --if-not-exists --topic "$topic" --partitions "$PARTITIONS"
     actual=$(kafka_topics --describe --topic "$topic" | grep -o 'PartitionCount: [0-9]*' | awk '{print $2}')
     if [[ "$actual" != "$PARTITIONS" ]]; then
         echo "topic $topic has $actual partitions, want $PARTITIONS; run 'make clean'" >&2
@@ -160,12 +162,12 @@ done
 
 # A dead letter is a whole event plus headers, so it may be larger than the
 # largest event.
-kafka_topics --create --if-not-exists --topic "$DLQ_TOPIC" --partitions 1 --replication-factor 1
+kafka_topics --create --if-not-exists --topic "$DLQ_TOPIC" --partitions 1
 kafka_configs --alter --topic "$DLQ_TOPIC" --add-config retention.ms=-1,max.message.bytes=2097152
 
 # Debezium sends its heartbeats to a topic of its own, never to the change topic.
 # Nobody reads them.
-kafka_topics --create --if-not-exists --topic "$HEARTBEAT_TOPIC" --partitions 1 --replication-factor 1
+kafka_topics --create --if-not-exists --topic "$HEARTBEAT_TOPIC" --partitions 1
 kafka_configs --alter --topic "$HEARTBEAT_TOPIC" --add-config retention.ms=3600000,segment.ms=3600000
 
 for migration in ../migrations/002_heartbeat.sql ../migrations/003_categories_brands.sql; do
