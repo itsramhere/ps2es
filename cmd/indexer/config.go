@@ -42,7 +42,7 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	// The default is not shown, because the environment's may hold a password.
 	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL, of the primary (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
-	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "Elasticsearch URL, or $ELASTICSEARCH_URL")
+	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic to read")
 	fs.StringVar(&c.dlq, "dlq", "", "dead-letter topic (default <topic>.dlq)")
 	fs.StringVar(&c.index, "index", pipeline.Index, "index to write, created if absent")
@@ -83,7 +83,7 @@ func (c config) validate() error {
 	case c.batchRecords < 1 || c.batchBytes < 1:
 		return errors.New("batch-records and batch-bytes must be positive")
 	}
-	return pipeline.CheckElasticsearchURL(c.elasticsearch)
+	return pipeline.CheckElasticsearchURLs(c.elasticsearch)
 }
 
 // metricsAddresses expands host:port or host:first-last.

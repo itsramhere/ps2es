@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"elastic-proj/internal/esbulk"
 )
@@ -27,6 +29,20 @@ func WaitReady(ctx context.Context, es *esbulk.Client) error {
 	return nil
 }
 
+// FindMember makes es talk to a node that is in touch with the master. Another one, cut
+// off from the rest of the cluster, would still answer reads from its outdated copy.
+func FindMember(ctx context.Context, es *esbulk.Client) error {
+	// The master answers this. A node that has none refuses, which is retried elsewhere.
+	status, body, err := es.Do(ctx, http.MethodGet, "/_cluster/health?master_timeout=5s", nil)
+	if err == nil && status != http.StatusOK {
+		err = fmt.Errorf("status %d: %s", status, esbulk.Snippet(body))
+	}
+	if err != nil {
+		return fmt.Errorf("cluster health: %w", err)
+	}
+	return nil
+}
+
 // Exists reports whether the index exists. A name that stands for other indices
 // is an error, because writing to it would reach those.
 func Exists(ctx context.Context, es *esbulk.Client, index string) (bool, error) {
@@ -40,19 +56,54 @@ func Exists(ctx context.Context, es *esbulk.Client, index string) (bool, error) 
 	return true, nil
 }
 
-// Create creates the index from body. created is false if it already exists,
-// for example because another process was faster.
+// copiesLimit bounds the wait for the replicas of a new index.
+const copiesLimit = 30 * time.Second
+
+// Create creates the index from body and waits until all copies of it are in use.
+// created is false if it already exists, for example because another process was
+// faster.
+//
+// Elasticsearch answers as soon as the first copy exists. Whatever was written before
+// the second one does would be lost with a single node, and committed offsets would
+// keep the events from being read again.
 func Create(ctx context.Context, es *esbulk.Client, index string, body []byte) (created bool, err error) {
 	status, response, err := es.Do(ctx, http.MethodPut, "/"+index, body)
 	switch {
 	case err != nil:
 		return false, err
 	case status == http.StatusOK:
-		return true, nil
+		created = true
 	case strings.Contains(string(response), "resource_already_exists_exception"):
-		return false, nil
 	default:
 		return false, fmt.Errorf("create index %s: status %d: %s", index, status, esbulk.Snippet(response))
+	}
+	return created, awaitCopies(ctx, es, index, copiesLimit)
+}
+
+// awaitCopies goes on after the limit: with too few nodes there is no place for a copy.
+func awaitCopies(ctx context.Context, es *esbulk.Client, index string, limit time.Duration) error {
+	for deadline := time.Now().Add(limit); ; {
+		var health struct {
+			Status string `json:"status"`
+			Nodes  int    `json:"number_of_data_nodes"`
+		}
+		exists, err := get(ctx, es, "/_cluster/health/"+index, &health)
+		switch {
+		case err != nil:
+			return err
+		case !exists:
+			return fmt.Errorf("index %s is gone", index)
+		case health.Status == "green" || health.Status == "yellow" && health.Nodes == 1:
+			return nil
+		case time.Now().After(deadline):
+			log.Printf("index %s is %s: it has fewer copies than it should, and a lost node can take changes with it", index, health.Status)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 
@@ -105,14 +156,33 @@ func IsEmpty(ctx context.Context, es *esbulk.Client, index string) (bool, error)
 		return false, err
 	}
 	var found struct {
-		Count int `json:"count"`
+		Count  int    `json:"count"`
+		Shards shards `json:"_shards"`
 	}
 	exists, err := get(ctx, es, "/"+index+"/_count", &found)
-	return exists && found.Count == 0, err
+	if err == nil {
+		err = found.Shards.err(index)
+	}
+	return err == nil && exists && found.Count == 0, err
+}
+
+// shards says on how many copies a request failed. Elasticsearch reports that with
+// status 200.
+type shards struct {
+	Failed   int             `json:"failed"`
+	Failures json.RawMessage `json:"failures"`
+}
+
+func (s shards) err(index string) error {
+	if s.Failed == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d copies of index %s failed: %s", s.Failed, index, esbulk.Snippet(s.Failures))
 }
 
 // Refresh makes everything written so far visible to searches. It fails if the
-// index cannot be searched, for example because it is closed.
+// index cannot be searched, for example because it is closed, and if one copy was
+// not refreshed: the next search could go to that one and miss changes.
 func Refresh(ctx context.Context, es *esbulk.Client, index string) error {
 	for _, path := range []string{"/_refresh", "/_search?size=0&allow_partial_search_results=false"} {
 		status, body, err := es.Do(ctx, http.MethodPost, "/"+index+path, nil)
@@ -121,6 +191,15 @@ func Refresh(ctx context.Context, es *esbulk.Client, index string) error {
 		}
 		if status != http.StatusOK {
 			return fmt.Errorf("index %s cannot be searched: status %d: %s", index, status, esbulk.Snippet(body))
+		}
+		var answer struct {
+			Shards shards `json:"_shards"`
+		}
+		if err := json.Unmarshal(body, &answer); err != nil {
+			return fmt.Errorf("decode answer to %s of index %s: %w", path, index, err)
+		}
+		if err := answer.Shards.err(index); err != nil {
+			return err
 		}
 	}
 	return nil

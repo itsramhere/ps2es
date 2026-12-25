@@ -11,6 +11,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+
+	"elastic-proj/internal/esbulk"
 )
 
 // Defaults for the local stack.
@@ -44,14 +46,16 @@ func Env(getenv func(string) string) func(name, fallback string) string {
 	}
 }
 
-// CheckElasticsearchURL refuses a URL that no request could use.
-func CheckElasticsearchURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("elasticsearch: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
-		return errors.New("elasticsearch must be an http or https URL")
+// CheckElasticsearchURLs refuses a list that holds a URL no request could use.
+func CheckElasticsearchURLs(urls string) error {
+	for _, raw := range esbulk.Nodes(urls) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("elasticsearch: %w", err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("elasticsearch: %q is not an http or https URL", raw)
+		}
 	}
 	return nil
 }
@@ -74,10 +78,13 @@ func CheckTopics(ctx context.Context, admin *kadm.Client, topics ...string) erro
 // Committed returns the group's committed offset in each partition of topic. A
 // partition without one is absent.
 func Committed(ctx context.Context, admin *kadm.Client, group, topic string) (map[int32]int64, error) {
-	offsets, err := admin.FetchOffsets(ctx, group)
-	if err == nil {
-		err = offsets.Error()
-	}
+	var offsets kadm.OffsetResponses
+	err := Failover(ctx, func() (err error) {
+		if offsets, err = admin.FetchOffsets(ctx, group); err == nil {
+			err = offsets.Error()
+		}
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read offsets of group %s: %w", group, err)
 	}
@@ -92,10 +99,13 @@ func Committed(ctx context.Context, admin *kadm.Client, group, topic string) (ma
 
 // EndOffsets returns the offset after the last event in each partition of topic.
 func EndOffsets(ctx context.Context, admin *kadm.Client, topic string) (map[int32]int64, error) {
-	listed, err := admin.ListEndOffsets(ctx, topic)
-	if err == nil {
-		err = listed.Error()
-	}
+	var listed kadm.ListedOffsets
+	err := Failover(ctx, func() (err error) {
+		if listed, err = admin.ListEndOffsets(ctx, topic); err == nil {
+			err = listed.Error()
+		}
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read end offsets of topic %s: %w", topic, err)
 	}
@@ -109,10 +119,13 @@ func EndOffsets(ctx context.Context, admin *kadm.Client, topic string) (map[int3
 // IndexerRuns reports whether the group has a member. A group that nothing has
 // used yet does not exist in Kafka, and so has none.
 func IndexerRuns(ctx context.Context, admin *kadm.Client, group string) (bool, error) {
-	groups, err := admin.DescribeGroups(ctx, group)
-	if err == nil {
-		err = groups.Error()
-	}
+	var groups kadm.DescribedGroups
+	err := Failover(ctx, func() (err error) {
+		if groups, err = admin.DescribeGroups(ctx, group); err == nil {
+			err = groups.Error()
+		}
+		return err
+	})
 	if errors.Is(err, kerr.GroupIDNotFound) {
 		return false, nil
 	}

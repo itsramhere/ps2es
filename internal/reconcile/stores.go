@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
+	"elastic-proj/internal/esindex"
 )
 
 // answerTimeout bounds one Elasticsearch call with its retries. It is longer
@@ -51,6 +53,13 @@ func (r *reconciler) call(ctx context.Context, method, path string, body, answer
 	return nil
 }
 
+// findMember comes before reads that a difference may be concluded from.
+func (r *reconciler) findMember(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
+	return esindex.FindMember(ctx, r.es)
+}
+
 // documents reads the newest version of each document, searchable or not. An
 // absent one is the zero document.
 func (r *reconciler) documents(ctx context.Context, ids []int64) (map[int64]document, error) {
@@ -90,8 +99,12 @@ func (r *reconciler) documents(ctx context.Context, ids []int64) (map[int64]docu
 // eachPageOfLiveIDs calls visit with the _id of every document that is not a
 // tombstone, as of now.
 func (r *reconciler) eachPageOfLiveIDs(ctx context.Context, visit func([]string) error) (err error) {
-	const keepAlive = "5m" // renewed by every page
-	if err := r.call(ctx, http.MethodPost, "/"+r.cfg.Index+"/_refresh", nil, nil); err != nil {
+	// Renewed by every page. If the node goes away, nobody can end this, and a node that
+	// comes back cannot take in its copy of the index again while its old state is kept.
+	const keepAlive = "1m"
+	refreshCtx, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
+	if err := esindex.Refresh(refreshCtx, r.es, r.cfg.Index); err != nil {
 		return err
 	}
 	var pit struct {

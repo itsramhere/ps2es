@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,17 +16,30 @@ import (
 	"time"
 )
 
-// requestTimeout is longer than the minute Elasticsearch itself waits for an
-// unavailable shard, so its own answer normally arrives first.
-const requestTimeout = 90 * time.Second
+const (
+	// requestTimeout is longer than the minute Elasticsearch itself waits for an
+	// unavailable shard, so its own answer normally arrives first.
+	requestTimeout = 90 * time.Second
 
-// Client talks to one Elasticsearch cluster.
+	// A node is given up after silentProbes probes in a row without an answer. The
+	// first one starts probePause after the request.
+	probePause   = 2 * time.Second
+	probeTimeout = 5 * time.Second
+	silentProbes = 2
+)
+
+var errSilent = errors.New("the node does not answer")
+
+// Client talks to one Elasticsearch cluster, through one node at a time.
 type Client struct {
-	url      string
+	nodes    []string
+	node     atomic.Int64 // index of the one that answered last
 	maxBytes int
 	http     http.Client
+	probe    http.Client
 
-	minBackoff, maxBackoff time.Duration
+	minBackoff, maxBackoff   time.Duration
+	probePause, probeTimeout time.Duration
 
 	retries atomic.Int64
 }
@@ -34,19 +48,32 @@ type Client struct {
 // the client was created. It may be called at any time.
 func (c *Client) Retries() int64 { return c.retries.Load() }
 
-// New returns a client for the cluster at url. A bulk request holds at most
-// maxBytes, unless a single document is larger than that.
-func New(url string, maxBytes int) *Client {
+// Nodes splits a comma-separated list of the URLs of a cluster's nodes.
+func Nodes(urls string) []string {
+	nodes := strings.Split(urls, ",")
+	for i, node := range nodes {
+		nodes[i] = strings.TrimRight(strings.TrimSpace(node), "/")
+	}
+	return nodes
+}
+
+// New returns a client for the cluster whose nodes are at urls, separated by commas. A
+// bulk request holds at most maxBytes, unless a single document is larger than that.
+func New(urls string, maxBytes int) *Client {
+	// Following a redirect could turn a write into a GET.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// A connection that was open before a node froze would say nothing about new ones.
+	fresh := http.DefaultTransport.(*http.Transport).Clone()
+	fresh.DisableKeepAlives = true
 	return &Client{
-		url:      strings.TrimRight(url, "/"),
-		maxBytes: maxBytes,
-		http: http.Client{
-			Timeout: requestTimeout,
-			// Following a redirect could turn a write into a GET.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		minBackoff: 100 * time.Millisecond,
-		maxBackoff: 10 * time.Second,
+		nodes:        Nodes(urls),
+		maxBytes:     maxBytes,
+		http:         http.Client{Timeout: requestTimeout, CheckRedirect: stay},
+		probe:        http.Client{Transport: fresh, CheckRedirect: stay},
+		minBackoff:   100 * time.Millisecond,
+		maxBackoff:   10 * time.Second,
+		probePause:   probePause,
+		probeTimeout: probeTimeout,
 	}
 }
 
@@ -117,14 +144,16 @@ func encode(op Op) []byte {
 // writeChunk sends body, which holds the pending ops, then resends only the
 // items that failed for a passing reason until none are left.
 func (c *Client) writeChunk(ctx context.Context, index string, ops []Op, pending []int, body []byte, results []Result) error {
+	node := c.node.Load()
 	for attempt := 0; ; attempt++ {
-		items, err := c.bulk(ctx, index, body)
+		items, err := c.bulk(ctx, &node, index, body)
 		if err != nil {
 			return err
 		}
 		if len(items) != len(pending) {
 			return fmt.Errorf("bulk response has %d items for %d operations", len(items), len(pending))
 		}
+		refusing := node
 		var retry []int
 		var retryReason string
 		for n, item := range items {
@@ -135,6 +164,18 @@ func (c *Client) writeChunk(ctx context.Context, index string, ops []Op, pending
 			case item.Status == http.StatusConflict:
 				results[i] = Result{Outcome: Superseded}
 			case retryable(item.Status):
+				retry = append(retry, i)
+				retryReason = item.String()
+			case item.Status == http.StatusNotFound:
+				// Elasticsearch also says so if a node has not opened its copy yet, or
+				// has closed it because it lost the master.
+				exists, err := c.exists(ctx, &node, index)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					return fmt.Errorf("write to index %s: %s", index, item)
+				}
 				retry = append(retry, i)
 				retryReason = item.String()
 			case item.Status == http.StatusBadRequest && !systemic[item.Error.Type]:
@@ -149,6 +190,9 @@ func (c *Client) writeChunk(ctx context.Context, index string, ops []Op, pending
 		log.Printf("elasticsearch refused %d of %d documents, retrying: %s", len(retry), len(pending), retryReason)
 		if err := c.sleep(ctx, attempt); err != nil {
 			return err
+		}
+		if node == refusing { // the look for the index may have found another one
+			node++
 		}
 		pending = retry
 		body = nil
@@ -185,9 +229,9 @@ func (i item) String() string {
 	return s
 }
 
-func (c *Client) bulk(ctx context.Context, index string, body []byte) ([]item, error) {
+func (c *Client) bulk(ctx context.Context, node *int64, index string, body []byte) ([]item, error) {
 	path := "/" + index + "/_bulk?filter_path=error,items.*.status,items.*.error"
-	status, response, err := c.Do(ctx, http.MethodPost, path, body)
+	status, response, err := c.do(ctx, node, http.MethodPost, path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -209,30 +253,71 @@ func (c *Client) bulk(ctx context.Context, index string, body []byte) ([]item, e
 	return items, nil
 }
 
+func (c *Client) exists(ctx context.Context, node *int64, index string) (bool, error) {
+	// Only a node that is in touch with the master knows. Another one refuses this, and
+	// the next one is asked.
+	if _, _, err := c.do(ctx, node, http.MethodGet, "/_cluster/health?master_timeout=5s", nil); err != nil {
+		return false, err
+	}
+	status, _, err := c.do(ctx, node, http.MethodHead, "/"+index, nil)
+	if err == nil && status != http.StatusOK && status != http.StatusNotFound {
+		err = fmt.Errorf("HEAD /%s: status %d", index, status)
+	}
+	return status == http.StatusOK, err
+}
+
 // Do sends one request and returns the response, whatever its status, except
-// that it retries network errors, overload and server errors until ctx ends.
-// Every request must therefore be safe to repeat.
+// that it retries network errors, overload and server errors until ctx ends,
+// each time on the next node. Every request must therefore be safe to repeat.
 func (c *Client) Do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	node := c.node.Load()
+	return c.do(ctx, &node, method, path, body)
+}
+
+// do starts at node, and leaves in it the one that answered.
+func (c *Client) do(ctx context.Context, node *int64, method, path string, body []byte) (int, []byte, error) {
 	for attempt := 0; ; attempt++ {
-		status, response, err := c.send(ctx, method, path, body)
+		*node %= int64(len(c.nodes))
+		status, response, err := c.send(ctx, c.nodes[*node], method, path, body)
 		if ctx.Err() != nil {
 			return 0, nil, ctx.Err()
 		}
 		if err == nil && !retryable(status) {
+			c.node.Store(*node)
 			return status, response, nil
 		}
 		if err == nil {
 			err = fmt.Errorf("status %d: %s", status, Snippet(response))
 		}
+		if len(c.nodes) > 1 {
+			err = fmt.Errorf("%s: %w", c.nodes[*node], err)
+		}
 		log.Printf("elasticsearch unavailable, retrying: %v", err)
 		if err := c.sleep(ctx, attempt); err != nil {
 			return 0, nil, err
 		}
+		*node++
 	}
 }
 
-func (c *Client) send(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.url+path, bytes.NewReader(body))
+func (c *Client) send(ctx context.Context, node, method, path string, body []byte) (int, []byte, error) {
+	if len(c.nodes) > 1 {
+		var abandon context.CancelCauseFunc
+		ctx, abandon = context.WithCancelCause(ctx)
+		defer abandon(nil)
+		go c.watch(ctx, node, abandon)
+	}
+	status, response, err := c.exchange(ctx, node, method, path, body)
+	if err != nil && context.Cause(ctx) == errSilent {
+		// The other connections to the node are no better.
+		c.http.CloseIdleConnections()
+		err = errSilent
+	}
+	return status, response, err
+}
+
+func (c *Client) exchange(ctx context.Context, node, method, path string, body []byte) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, node+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -244,6 +329,43 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte) (in
 	defer resp.Body.Close()
 	response, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, response, err
+}
+
+// watch abandons a request, which ends ctx, once its node answers nothing at all. A
+// machine that is frozen or unplugged neither refuses nor resets a connection, so only
+// the silence tells. A node that is slow and answers the probes keeps its request:
+// under overload, sending it again elsewhere would add to the load and might never end.
+func (c *Client) watch(ctx context.Context, node string, abandon context.CancelCauseFunc) {
+	for silent := 0; silent < silentProbes; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(c.probePause):
+		}
+		if c.answers(ctx, node) {
+			silent = 0
+		} else {
+			silent++
+		}
+	}
+	abandon(errSilent)
+}
+
+// answers reports whether the node answers a request that needs no other node,
+// whatever the answer.
+func (c *Client) answers(ctx context.Context, node string) bool {
+	ctx, cancel := context.WithTimeout(ctx, c.probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, node+"/", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.probe.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 func retryable(status int) bool {

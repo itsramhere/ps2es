@@ -40,8 +40,8 @@ func TestParseConfig(t *testing.T) {
 		{"-index", ""},
 		{"-page-size", "0"},
 		{"-page-size", "10001"},
-		{"-grace", "-1s"},
-		{"-grace", "5s", "-settle-timeout", "5s"},
+		{"-settle-timeout", "-1s"},
+		{"-settle-timeout", "5s"},
 	} {
 		if _, err := parseConfig(args, none, io.Discard); err == nil {
 			t.Errorf("%q: want an error", args)

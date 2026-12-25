@@ -58,7 +58,7 @@ func parseConfig(args []string, getenv func(string) string, out io.Writer) (conf
 	// The default is not shown, because the environment's may hold a password.
 	fs.StringVar(&c.dsn, "dsn", "", "Postgres connection URL (default $DATABASE_URL, else the local stack)")
 	fs.StringVar(&brokers, "brokers", env("KAFKA_BROKERS", pipeline.Brokers), "comma-separated Kafka brokers, or $KAFKA_BROKERS")
-	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "Elasticsearch URL, or $ELASTICSEARCH_URL")
+	fs.StringVar(&c.elasticsearch, "elasticsearch", env("ELASTICSEARCH_URL", pipeline.ElasticsearchURL), "comma-separated URLs of Elasticsearch nodes, or $ELASTICSEARCH_URL")
 	fs.StringVar(&c.topic, "topic", pipeline.Topic, "change topic that the indexer reads")
 	fs.StringVar(&c.index, "index", "", "index to work on (required)")
 	fs.StringVar(&c.alias, "alias", pipeline.Alias, "read alias")
@@ -113,10 +113,10 @@ func (c config) validate() error {
 		return errors.New("page-size must be positive")
 	case c.command == "switch" && c.slot == "":
 		return errors.New("slot must not be empty")
-	case c.command == "switch" && c.settleTimeout <= reconcile.Grace:
-		return fmt.Errorf("settle-timeout must be longer than %s", reconcile.Grace)
+	case c.command == "switch" && c.settleTimeout < reconcile.MinSettleTimeout:
+		return fmt.Errorf("settle-timeout must be at least %s", reconcile.MinSettleTimeout)
 	}
-	return pipeline.CheckElasticsearchURL(c.elasticsearch)
+	return pipeline.CheckElasticsearchURLs(c.elasticsearch)
 }
 
 // readMapping refuses a file without mappings: Elasticsearch would accept an

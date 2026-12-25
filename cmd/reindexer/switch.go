@@ -15,8 +15,8 @@ import (
 )
 
 // aliasTimeout bounds the requests around the move of the alias, with their
-// retries.
-const aliasTimeout = time.Minute
+// retries. A cluster needs over a minute and a half if its master has just frozen.
+const aliasTimeout = 3 * time.Minute
 
 // switchAlias points the read alias to the index, and only there. Unless
 // forced, it first makes sure that the index is complete and kept up to date.
@@ -43,6 +43,9 @@ func (r *reindexer) switchAlias(ctx context.Context) error {
 func (r *reindexer) target(ctx context.Context) (esindex.Alias, error) {
 	ctx, cancel := context.WithTimeout(ctx, aliasTimeout)
 	defer cancel()
+	if err := esindex.FindMember(ctx, r.es); err != nil {
+		return nil, err
+	}
 	exists, err := esindex.Exists(ctx, r.es, r.cfg.index)
 	if err != nil {
 		return nil, err
@@ -72,7 +75,7 @@ func (r *reindexer) check(ctx context.Context) error {
 	log.Printf("comparing index %s with Postgres", r.cfg.index)
 	report, err := reconcile.Run(ctx, reconcile.Config{
 		Index: r.cfg.index, Topic: r.cfg.topic, Group: r.cfg.group, Slot: r.cfg.slot,
-		PageSize: reconcile.PageSize, SettleTimeout: r.cfg.settleTimeout, Grace: reconcile.Grace,
+		PageSize: reconcile.PageSize, SettleTimeout: r.cfg.settleTimeout,
 	}, db, r.kafka, r.es)
 	if err != nil {
 		return fmt.Errorf("could not compare index %s with Postgres: %w", r.cfg.index, err)
@@ -89,6 +92,9 @@ func (r *reindexer) check(ctx context.Context) error {
 func (r *reindexer) move(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, aliasTimeout)
 	defer cancel()
+	if err := esindex.FindMember(ctx, r.es); err != nil {
+		return err
+	}
 	// Searches must not go back in time, and must not start to fail.
 	if err := esindex.Refresh(ctx, r.es, r.cfg.index); err != nil {
 		return err

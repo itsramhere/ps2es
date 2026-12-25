@@ -18,9 +18,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kadm"
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
 	"elastic-proj/internal/reconcile"
 )
 
@@ -67,9 +67,9 @@ func run(ctx context.Context, cfg config) (reconcile.Report, error) {
 		return reconcile.Report{}, fmt.Errorf("connect to Postgres: %w", err)
 	}
 	defer db.Close(context.WithoutCancel(ctx))
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.brokers...))
+	client, err := pipeline.NewKafkaClient(cfg.brokers)
 	if err != nil {
-		return reconcile.Report{}, fmt.Errorf("kafka client: %w", err)
+		return reconcile.Report{}, err
 	}
 	defer client.Close()
 	return reconcile.Run(ctx, cfg.Config, db, kadm.NewClient(client), esbulk.New(cfg.elasticsearch, bulkBytes))

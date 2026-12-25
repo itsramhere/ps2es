@@ -1,12 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +14,7 @@ const (
 	sampleInterval = time.Second            // shortest time between two samples
 	searchInterval = 100 * time.Millisecond // also how precise a sample is
 	searchTimeout  = 5 * time.Second
+	nodePatience   = 5 * time.Second
 	errorPause     = time.Second
 )
 
@@ -31,8 +29,8 @@ type sample struct {
 // change at a time, on its own goroutine and with its own requests, so a slow
 // search costs samples and never holds up indexing.
 type sampler struct {
-	url     string
-	http    http.Client
+	asker
+	path    string
 	delay   prometheus.Histogram
 	next    chan sample
 	waiting atomic.Pointer[sample]
@@ -42,8 +40,8 @@ type sampler struct {
 
 func newSampler(elasticsearch, index string) *sampler {
 	return &sampler{
-		url:  strings.TrimRight(elasticsearch, "/") + "/" + index + "/_search?filter_path=hits.hits._version",
-		http: http.Client{Timeout: searchTimeout},
+		asker: newAsker(elasticsearch, searchTimeout),
+		path:  "/" + index + "/_search?filter_path=hits.hits._version",
 		delay: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "indexer_commit_to_searchable_seconds",
 			Help:    "Time from the commit in Postgres until a search found the change, measured on about one change a second.",
@@ -83,7 +81,7 @@ func (s *sampler) run(ctx context.Context) {
 func (s *sampler) follow(ctx context.Context, c sample) {
 	s.waiting.Store(&c)
 	defer s.waiting.Store(nil)
-	for {
+	for started := time.Now(); ; {
 		found, err := s.searchable(ctx, c)
 		if found {
 			s.delay.Observe(delay(c.committed, time.Now()))
@@ -92,6 +90,8 @@ func (s *sampler) follow(ctx context.Context, c sample) {
 		pause := searchInterval
 		if err != nil {
 			pause = errorPause // the indexer's own requests report outages
+		} else if time.Since(started) > nodePatience {
+			s.leave() // a node that is cut off from the others never has news
 		}
 		select {
 		case <-ctx.Done():
@@ -113,19 +113,6 @@ func (s *sampler) pending() float64 {
 // same row. It searches the index, because the alias hides deleted products.
 func (s *sampler) searchable(ctx context.Context, c sample) (bool, error) {
 	query := fmt.Appendf(nil, `{"query":{"ids":{"values":[%q]}},"version":true,"_source":false}`, c.id)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(query))
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("status %d", resp.StatusCode)
-	}
 	var answer struct {
 		Hits struct {
 			Hits []struct {
@@ -133,7 +120,7 @@ func (s *sampler) searchable(ctx context.Context, c sample) (bool, error) {
 			} `json:"hits"`
 		} `json:"hits"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+	if err := s.ask(ctx, http.MethodPost, s.path, query, &answer); err != nil {
 		return false, err
 	}
 	hits := answer.Hits.Hits

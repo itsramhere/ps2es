@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -96,9 +95,9 @@ func run(ctx context.Context, cfg config) error {
 }
 
 func checkTopics(ctx context.Context, cfg config, topics []string) error {
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.brokers...))
+	client, err := pipeline.NewKafkaClient(cfg.brokers)
 	if err != nil {
-		return fmt.Errorf("kafka client: %w", err)
+		return err
 	}
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(ctx, kafkaSetupTimeout)

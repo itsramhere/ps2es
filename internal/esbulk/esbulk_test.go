@@ -154,7 +154,6 @@ func sentIDs(t *testing.T, s *server) []string {
 
 func TestWriteStopsOnSystemicErrors(t *testing.T) {
 	for name, r := range map[string]reply{
-		"index missing":     ok(done(201), failed(404, "index_not_found_exception")),
 		"index read-only":   ok(done(201), failed(403, "cluster_block_exception")),
 		"item unauthorized": ok(done(201), failed(401, "security_exception")),
 		"index closed":      ok(done(201), failed(400, "index_closed_exception")),
@@ -175,6 +174,41 @@ func TestWriteStopsOnSystemicErrors(t *testing.T) {
 			}
 			if len(s.requests) != 1 {
 				t.Errorf("sent %d requests, want 1", len(s.requests))
+			}
+		})
+	}
+}
+
+// A node says that the index is missing also if only its own copy is. The indexer would
+// stop for good, so it has to be true.
+func TestMissingIndexIsCheckedFirst(t *testing.T) {
+	for name, exists := range map[string]bool{"index missing": false, "copy missing": true} {
+		t.Run(name, func(t *testing.T) {
+			writes := 0
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/_cluster/health":
+				case r.Method == http.MethodHead && r.URL.Path == "/products":
+					if !exists {
+						w.WriteHeader(http.StatusNotFound)
+					}
+				case writes == 0:
+					writes++
+					io.WriteString(w, ok(done(201), failed(404, "index_not_found_exception")).body)
+				default:
+					writes++
+					io.WriteString(w, ok(done(201)).body)
+				}
+			}))
+			defer s.Close()
+			c := New(s.URL, 1<<20)
+			c.minBackoff = time.Millisecond
+			results, err := write(t, c, op("a", 1), op("b", 2))
+			if exists && (err != nil || !reflect.DeepEqual(outcomes(results), []Outcome{Indexed, Indexed}) || writes != 2) {
+				t.Errorf("results %v, err %v after %d writes, want both indexed after 2", results, err, writes)
+			}
+			if !exists && (err == nil || !strings.Contains(err.Error(), "index_not_found_exception") || writes != 1) {
+				t.Errorf("err %v after %d writes, want an immediate error", err, writes)
 			}
 		})
 	}

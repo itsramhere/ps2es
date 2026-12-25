@@ -29,7 +29,7 @@ var delayBuckets = []float64{
 	.025, .05, .1, .2, .3, .5, .75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 4 * 3600,
 }
 
-func newMetrics(index string, es *esbulk.Client, s *sampler) *metrics {
+func newMetrics(index string, es *esbulk.Client, s *sampler, n *nodeCounter) *metrics {
 	registry := prometheus.NewRegistry()
 	events := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "indexer_events_total",
@@ -61,6 +61,14 @@ func newMetrics(index string, es *esbulk.Client, s *sampler) *metrics {
 			Name: "indexer_searchable_pending_seconds",
 			Help: "Time since the commit of the sampled change that no search has found yet, 0 if there is none.",
 		}, s.pending),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "indexer_elasticsearch_nodes",
+			Help: "Nodes in the Elasticsearch cluster, 0 if none of them can tell.",
+		}, n.count),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "indexer_elasticsearch_nodes_configured",
+			Help: "Elasticsearch nodes that the indexer was given.",
+		}, func() float64 { return float64(len(n.nodes)) }),
 	)
 	return m
 }

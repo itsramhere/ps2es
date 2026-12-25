@@ -31,9 +31,15 @@ func TestParseConfig(t *testing.T) {
 		t.Errorf("dsn %q brokers %q elasticsearch %q, want the environment, then the flag, to win", c.dsn, c.brokers, c.elasticsearch)
 	}
 
+	if c, err = parseConfig([]string{"-elasticsearch", "http://a:9200,http://b:9200"}, none, io.Discard); err != nil || c.elasticsearch != "http://a:9200,http://b:9200" {
+		t.Errorf("elasticsearch %q, %v, want both nodes", c.elasticsearch, err)
+	}
+
 	for _, args := range [][]string{
 		{"extra"},
 		{"-elasticsearch", "localhost:9200"},
+		{"-elasticsearch", "http://localhost:9200,"},
+		{"-elasticsearch", "http://localhost:9200,localhost:9201"},
 		{"-index", ""},
 		{"-batch-records", "0"},
 		{"-batch-bytes", "0"},

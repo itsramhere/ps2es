@@ -37,8 +37,7 @@ type Consumer struct {
 // NewConsumer does not connect yet. The caller must have used the same connection
 // settings just before.
 func NewConsumer(brokers []string, group, dlq string, topics []string, options ...kgo.Opt) (*Consumer, error) {
-	client, err := kgo.NewClient(append([]kgo.Opt{
-		kgo.SeedBrokers(brokers...),
+	client, err := NewKafkaClient(brokers, append([]kgo.Opt{
 		kgo.ConsumeTopics(topics...),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
@@ -52,7 +51,7 @@ func NewConsumer(brokers []string, group, dlq string, topics []string, options .
 		kgo.ProducerBatchMaxBytes(maxDeadLetterBytes),
 	}, options...)...)
 	if err != nil {
-		return nil, fmt.Errorf("kafka client: %w", err)
+		return nil, err
 	}
 	return &Consumer{client, dlq}, nil
 }

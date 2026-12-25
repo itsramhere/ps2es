@@ -34,15 +34,17 @@ const (
 const (
 	PageSize      = 500
 	SettleTimeout = 30 * time.Second
-	Grace         = 2 * time.Second
 )
+
+// MinSettleTimeout leaves time for Debezium's heartbeat, which comes every 5 seconds. On
+// a quiet table, nothing else makes progress.
+const MinSettleTimeout = 10 * time.Second
 
 type Config struct {
 	Index, Topic, Group, Slot string
 
 	PageSize      int           // rows or documents read at once
 	SettleTimeout time.Duration // longest wait without progress
-	Grace         time.Duration // how long Kafka must be quiet
 	Repair        bool
 }
 
@@ -201,6 +203,9 @@ func (r *reconciler) confirm(ctx context.Context, ids []int64) (found []Finding,
 
 		var again []int64
 		for chunk := range slices.Chunk(ids, r.cfg.PageSize) {
+			if err := r.findMember(ctx); err != nil {
+				return nil, nil, err
+			}
 			docs, err := r.documents(ctx, chunk)
 			if err != nil {
 				return nil, nil, err

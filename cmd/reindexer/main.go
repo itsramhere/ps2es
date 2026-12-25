@@ -22,9 +22,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kadm"
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	"elastic-proj/internal/esbulk"
+	"elastic-proj/internal/pipeline"
 )
 
 const (
@@ -70,9 +70,9 @@ func main() {
 }
 
 func run(ctx context.Context, cfg config) (int, error) {
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.brokers...))
+	client, err := pipeline.NewKafkaClient(cfg.brokers)
 	if err != nil {
-		return 0, fmt.Errorf("kafka client: %w", err)
+		return 0, err
 	}
 	defer client.Close()
 	r := &reindexer{cfg: cfg, kafka: kadm.NewClient(client), es: esbulk.New(cfg.elasticsearch, bulkBytes)}

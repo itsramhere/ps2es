@@ -133,7 +133,7 @@ func (r *reindexer) startGroup(ctx context.Context, ends map[int32]int64) error 
 		offsets.AddOffset(r.cfg.topic, partition, end, -1)
 	}
 	// Kafka refuses this if an indexer has joined the group in the meantime.
-	if err := r.kafka.CommitAllOffsets(ctx, r.cfg.group, offsets); err != nil {
+	if err := pipeline.Failover(ctx, func() error { return r.kafka.CommitAllOffsets(ctx, r.cfg.group, offsets) }); err != nil {
 		return fmt.Errorf("set the start of consumer group %s: %w", r.cfg.group, err)
 	}
 	log.Printf("consumer group %s starts at the current end of topic %s", r.cfg.group, r.cfg.topic)

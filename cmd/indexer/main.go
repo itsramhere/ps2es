@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
-	"github.com/twmb/franz-go/pkg/kgo"
 
 	"elastic-proj/internal/esbulk"
 	"elastic-proj/internal/pipeline"
@@ -55,11 +53,13 @@ func run(ctx context.Context, cfg config) error {
 	defer cancel()
 	es := esbulk.New(cfg.elasticsearch, cfg.batchBytes)
 	sampler := newSampler(cfg.elasticsearch, cfg.index)
-	metrics := newMetrics(cfg.index, es, sampler)
+	nodes := newNodeCounter(cfg.elasticsearch)
+	metrics := newMetrics(cfg.index, es, sampler, nodes)
 	if listener := listenMetrics(cfg.metrics); listener != nil {
 		defer listener.Close()
 		go metrics.serve(listener)
 		go sampler.run(ctx)
+		go nodes.run(ctx)
 	}
 	db, err := pipeline.ConnectPostgres(ctx, cfg.dsn)
 	if err == nil {
@@ -88,9 +88,9 @@ func run(ctx context.Context, cfg config) error {
 }
 
 func setup(ctx context.Context, cfg config, es *esbulk.Client) error {
-	client, err := kgo.NewClient(kgo.SeedBrokers(cfg.brokers...))
+	client, err := pipeline.NewKafkaClient(cfg.brokers)
 	if err != nil {
-		return fmt.Errorf("kafka client: %w", err)
+		return err
 	}
 	defer client.Close()
 	admin := kadm.NewClient(client)

@@ -49,38 +49,17 @@ func (r *reconciler) settle(ctx context.Context, target int64) error {
 }
 
 // awaitDebezium waits until Debezium has handed every change before target to
-// Kafka. The slot's confirmed position proves it, but on a quiet table it moves
-// only after a heartbeat, every few seconds. So it is also enough that Postgres
-// has sent everything before target and that nothing has arrived in the change
-// topics for the grace period: what Debezium still held would have. Heartbeats go
-// to another topic and do not count.
+// Kafka. Only the slot's confirmed position proves that. On a quiet table it moves with
+// the next heartbeat. That Postgres has sent everything and nothing more arrives in Kafka
+// proves nothing: Debezium may hold the changes while a broker does not answer.
 func (r *reconciler) awaitDebezium(ctx context.Context, target int64) error {
-	topics := []string{r.cfg.Topic}
-	for _, ref := range products.References {
-		topics = append(topics, ref.Topic)
-	}
-	var quietSince time.Time
-	var lastEnds int64
 	return r.await(ctx, func(ctx context.Context) (state, error) {
 		slot, err := r.slotPosition(ctx)
 		if err != nil {
 			return state{}, err
 		}
-		total := int64(0)
-		for _, topic := range topics {
-			ends, err := pipeline.EndOffsets(ctx, r.kafka, topic)
-			if err != nil {
-				return state{}, err
-			}
-			for _, end := range ends {
-				total += end
-			}
-		}
-		if slot.sent < target || quietSince.IsZero() || total != lastEnds {
-			quietSince, lastEnds = time.Now(), total
-		}
 		return state{
-			done:     slot.confirmed >= target || slot.sent >= target && time.Since(quietSince) >= r.cfg.Grace,
+			done:     slot.confirmed >= target,
 			progress: min(slot.sent, target) + min(slot.confirmed, target),
 			waiting: fmt.Sprintf("Debezium to deliver the changes before log position %d (replication slot %s: active=%t sent=%d confirmed=%d); is the connector running?",
 				target, r.cfg.Slot, slot.active, slot.sent, slot.confirmed),

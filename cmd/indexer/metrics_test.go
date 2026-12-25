@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -40,7 +41,7 @@ func TestListenMetricsTakesFirstFreePort(t *testing.T) {
 
 func TestServeMetrics(t *testing.T) {
 	es := esbulk.New("http://127.0.0.1:1", 1000)
-	m := newMetrics("products_v2", es, newSampler("http://127.0.0.1:1", "products_v2"))
+	m := newMetrics("products_v2", es, newSampler("http://127.0.0.1:1", "products_v2"), newNodeCounter("http://a:1,http://b:2,http://c:3"))
 	m.superseded.Add(3)
 	listener := listenMetrics([]string{"127.0.0.1:0"})
 	if listener == nil {
@@ -63,6 +64,9 @@ func TestServeMetrics(t *testing.T) {
 		`indexer_events_total{index="products_v2",outcome="dead_lettered"} 0`,
 		`indexer_elasticsearch_retries_total{index="products_v2"} 0`,
 		`indexer_searchable_pending_seconds{index="products_v2"} 0`,
+		`indexer_elasticsearch_nodes_configured{index="products_v2"} 3`,
+		// Not 0, which would look like a lost cluster before the first look.
+		`indexer_elasticsearch_nodes{index="products_v2"} NaN`,
 	} {
 		if !strings.Contains(string(body), want+"\n") {
 			t.Errorf("no line %s in:\n%s", want, body)
@@ -170,5 +174,62 @@ func TestSamplerNeverBlocks(t *testing.T) {
 	case <-stopped:
 	case <-time.After(time.Second):
 		t.Error("a hanging search held up the shutdown")
+	}
+}
+
+func TestMeasuringLeavesFailedNode(t *testing.T) {
+	t.Parallel()
+	bad, asked := searches(t, -1)
+	good, _ := searches(t, 7)
+	s := newSampler(bad+","+good, "products")
+	for range 2 {
+		s.follow(t.Context(), sample{"1", 7, time.Now()})
+	}
+	if count, _ := observed(t, s); count != 2 || asked.Load() != 1 {
+		t.Errorf("%d delays, and %d searches on the node that fails, want 2 and 1", count, asked.Load())
+	}
+}
+
+// It answers without an error, but never has news.
+func TestMeasuringLeavesOutdatedNode(t *testing.T) {
+	t.Parallel()
+	outdated, _ := searches(t, 6)
+	good, _ := searches(t, 7)
+	s := newSampler(outdated+","+good, "products")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*nodePatience)
+	defer cancel()
+	s.follow(ctx, sample{"1", 7, time.Now()})
+	if count, _ := observed(t, s); count != 1 {
+		t.Error("the change was not found on the other node")
+	}
+}
+
+func TestNodeCounter(t *testing.T) {
+	t.Parallel()
+	node := func(status int, body string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			io.WriteString(w, body)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+	cutOff, member := node(503, `{"error":"no master"}`), node(200, `{"status":"green","number_of_nodes":2}`)
+	const gone = "http://127.0.0.1:1"
+	for urls, want := range map[string]float64{
+		member:                             2,
+		gone + "," + cutOff + "," + member: 2,
+		gone + "," + cutOff:                0, // there may be more, but nobody can say so
+	} {
+		n := newNodeCounter(urls)
+		if !math.IsNaN(n.count()) {
+			t.Errorf("%v before the first look", n.count())
+		}
+		for range 2 {
+			n.look(t.Context())
+			if n.count() != want {
+				t.Errorf("%s: %v nodes, want %v", urls, n.count(), want)
+			}
+		}
 	}
 }
