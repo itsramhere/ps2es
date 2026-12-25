@@ -33,6 +33,8 @@ import (
 	"elastic-proj/internal/transform"
 )
 
+func init() { needNodes = 1 }
+
 var (
 	quick   = flag.Bool("quick", false, "fewer points, shorter runs and no repeats: shows that the benchmark works, not how fast the indexer is")
 	repeats = flag.Int("repeats", 3, "runs of each point")
@@ -453,7 +455,7 @@ func readCPU(ctx context.Context) cpuReading {
 		wg.Go(func() {
 			// The kernel's own count of the container's CPU time, for version 1 or 2 of
 			// control groups, and then that of the whole machine.
-			out, err := exec.CommandContext(ctx, "docker", "compose", "-f", "../deploy/docker-compose.yml", "exec", "-T", service, "sh", "-c",
+			out, err := composeCommand(ctx, "exec", "-T", service, "sh", "-c",
 				`cat /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null || sed -n 's/^usage_usec \(.*\)/\1000/p' /sys/fs/cgroup/cpu.stat; sed 1q /proc/stat`).Output()
 			mu.Lock()
 			defer mu.Unlock()

@@ -1,0 +1,44 @@
+name: Cluster
+
+# Only by hand. It takes about two hours, and the runner may be too small for it.
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+env:
+  CLUSTER: "1"
+
+jobs:
+  faults:
+    name: Fault tests of the cluster
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Memory before
+        run: free -m
+      - name: Start the cluster
+        run: make up
+      - name: Smoke test
+        run: make smoke
+      - name: Memory of the cluster
+        run: |
+          free -m
+          docker stats --no-stream
+      - name: Fault tests
+        run: make cluster-faults
+      - name: Memory after
+        if: always()
+        run: |
+          free -m
+          docker stats --no-stream
+      - name: Logs of the stack
+        if: failure()
+        run: |
+          export COMPOSE_FILE="$PWD/deploy/docker-compose.yml:$PWD/deploy/cluster.yml"
+          docker compose ps --all
+          docker compose logs --no-color --tail 300

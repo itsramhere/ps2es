@@ -29,7 +29,7 @@ jobs:
       - name: Vet
         run: |
           go vet ./...
-          for tag in smoke integration faults bench; do go vet -tags "$tag" ./test; done
+          for tag in smoke integration faults cluster bench; do go vet -tags "$tag" ./test; done
       - name: Unit tests
         run: go test -race ./...
       - name: Alert rules

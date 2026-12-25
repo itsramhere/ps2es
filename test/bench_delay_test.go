@@ -393,12 +393,12 @@ func (o *observer) checkpoint(ctx context.Context, index string) error {
 }
 
 func ask(ctx context.Context, method, path, body string, answer any) error {
-	req, err := http.NewRequestWithContext(ctx, method, elasticsearchURL+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, elasticsearchNodes[0]+path, strings.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := web.Do(req)
 	if err != nil {
 		return err
 	}

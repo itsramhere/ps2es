@@ -224,7 +224,7 @@ type crashPoint struct {
 }
 
 func newCrashPoint(t *testing.T) *crashPoint {
-	u, err := url.Parse(elasticsearchURL)
+	u, err := url.Parse(elasticsearchNodes[0])
 	must(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	c := &crashPoint{arm: make(chan bool, 1), held: make(chan string, 1), release: make(chan struct{})}

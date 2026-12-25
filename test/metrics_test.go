@@ -111,7 +111,7 @@ func TestDelayStartsAtCommit(t *testing.T) {
 // An indexer in trouble must not wait for its own measurements.
 func TestHangingSearchDoesNotDelayIndexing(t *testing.T) {
 	t.Parallel()
-	u, err := url.Parse(elasticsearchURL)
+	u, err := url.Parse(elasticsearchNodes[0])
 	must(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	es := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

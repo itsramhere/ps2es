@@ -194,8 +194,7 @@ func startSearches(t *testing.T, alias string, ids []int64) *searches {
 }
 
 func searchOnce(alias string, query []byte, want int) error {
-	client := http.Client{Timeout: patience}
-	resp, err := client.Post(elasticsearchURL+"/"+alias+"/_search", "application/json", strings.NewReader(string(query)))
+	resp, err := web.Post(elasticsearchNodes[0]+"/"+alias+"/_search", "application/json", strings.NewReader(string(query)))
 	if err != nil {
 		return err
 	}

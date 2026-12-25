@@ -1,4 +1,4 @@
-//go:build integration || faults || bench
+//go:build integration || faults || cluster || bench
 
 package test
 
@@ -31,12 +31,24 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"elastic-proj/internal/pipeline"
 )
 
 const patience = 60 * time.Second
 
+// web sends every HTTP request of the tests. A request without a limit can wait for a
+// quarter of an hour, and the test passes in the end. Elasticsearch itself may wait for a
+// minute. TestRequestsHaveLimit keeps other clients out.
+var web = http.Client{Timeout: 90 * time.Second}
+
 var (
-	elasticsearchURL = env("ELASTICSEARCH_URL", "http://127.0.0.1:9200")
+	// Of every node, separated by commas, as the programs take it.
+	elasticsearchURL   = env("ELASTICSEARCH_URL", "http://127.0.0.1:9200")
+	elasticsearchNodes = strings.Split(elasticsearchURL, ",")
+
+	// Nodes of each kind that the tests need. 0 stands for any number.
+	needNodes int
 
 	indexerBinary    string
 	reconcilerBinary string
@@ -70,12 +82,16 @@ func TestMain(m *testing.M) {
 			return 1
 		}
 		defer db.Close()
-		if kafka, err = kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner())); err != nil {
+		if kafka, err = pipeline.NewKafkaClient(brokers, kgo.RecordPartitioner(kgo.ManualPartitioner())); err != nil {
 			log.Print(err)
 			return 1
 		}
 		defer kafka.Close()
 		admin = kadm.NewClient(kafka)
+		if err := checkNodes(); err != nil {
+			log.Print(err)
+			return 1
+		}
 		// Most rows of the tests are in this category and of this brand. It stays,
 		// because an interrupted test may have left some behind.
 		if _, err := db.Exec(context.Background(), `
@@ -88,6 +104,34 @@ func TestMain(m *testing.M) {
 	}())
 }
 
+// checkNodes makes sure that tests which take nodes away have the right stack.
+func checkNodes() error {
+	if needNodes == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	defer cancel()
+	kafkas, err := admin.ListBrokers(ctx)
+	if err != nil {
+		return err
+	}
+	_, body, err := askNode(ctx, elasticsearchNodes[0], http.MethodGet, "/_cluster/health", "")
+	if err != nil {
+		return err
+	}
+	var health struct {
+		Nodes int `json:"number_of_nodes"`
+	}
+	if err := json.Unmarshal(body, &health); err != nil {
+		return err
+	}
+	if len(kafkas) != needNodes || health.Nodes != needNodes || len(elasticsearchNodes) != needNodes || len(brokers) != needNodes {
+		return fmt.Errorf("the stack has %d Kafka and %d Elasticsearch nodes, ELASTICSEARCH_URL names %d and KAFKA_BROKERS %d; these tests need %d of each",
+			len(kafkas), health.Nodes, len(elasticsearchNodes), len(brokers), needNodes)
+	}
+	return nil
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -95,9 +139,16 @@ func must(t *testing.T, err error) {
 	}
 }
 
+// composeCommand runs on the stack that COMPOSE_FILE stands for, as make does.
+func composeCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "docker", append([]string{"compose"}, args...)...)
+	cmd.Env = append(os.Environ(), "COMPOSE_FILE="+env("COMPOSE_FILE", "../deploy/docker-compose.yml"))
+	return cmd
+}
+
 func compose(t *testing.T, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("docker", append([]string{"compose", "-f", "../deploy/docker-compose.yml"}, args...)...)
+	cmd := composeCommand(context.Background(), args...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -114,11 +165,17 @@ func eventually(t *testing.T, what string, check func() error) {
 	within(t, patience, what, check)
 }
 
+// within does the same with another limit. One check that takes longer than that is a
+// failure too, whatever it returns.
 func within(t *testing.T, limit time.Duration, what string, check func() error) {
 	t.Helper()
 	deadline := time.Now().Add(limit)
 	for {
+		began := time.Now()
 		err := check()
+		if took := time.Since(began); took > limit {
+			t.Fatalf("%s: one check took %s, with a limit of %s: %v", what, took.Round(time.Second), limit, err)
+		}
 		if err == nil {
 			return
 		}
@@ -186,9 +243,9 @@ func newTopic(t *testing.T, partitions int32, dlqConfig map[string]*string) stri
 	t.Helper()
 	name := uniqueName("cdc")
 	ctx := t.Context()
-	_, err := admin.CreateTopic(ctx, partitions, 1, nil, name)
+	_, err := admin.CreateTopic(ctx, partitions, -1, nil, name)
 	must(t, err)
-	_, err = admin.CreateTopic(ctx, 1, 1, dlqConfig, name+".dlq")
+	_, err = admin.CreateTopic(ctx, 1, -1, dlqConfig, name+".dlq")
 	must(t, err)
 	t.Cleanup(func() {
 		if _, err := admin.DeleteTopics(context.Background(), name, name+".dlq"); err != nil {
@@ -430,7 +487,7 @@ func metricsAddress(t *testing.T, p *process) string {
 // scrape returns the indexer's series with their labels, except the index.
 func scrape(t *testing.T, address string) map[string]float64 {
 	t.Helper()
-	resp, err := http.Get(address)
+	resp, err := web.Get(address)
 	must(t, err)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
@@ -558,17 +615,51 @@ func (v verdict) expect(t *testing.T, code int, found map[string][]string) {
 	}
 }
 
+// lonely is the URL of a node that is cut off from the others, but not from its clients.
+// It answers searches with what it has, so whoever wants to see the latest must not ask it.
+var lonely atomic.Value
+
+func currentNodes() []string {
+	return slices.DeleteFunc(slices.Clone(elasticsearchNodes), func(node string) bool { return node == lonely.Load() })
+}
+
+// request asks the only node, or the first of several that answers. With several, a
+// node may be away, and a request that needs it waits for up to half a minute.
 func request(t *testing.T, method, path, body string) (int, []byte) {
 	t.Helper()
-	req, err := http.NewRequest(method, elasticsearchURL+path, strings.NewReader(body))
-	must(t, err)
+	if len(elasticsearchNodes) == 1 {
+		status, data, err := askNode(context.Background(), elasticsearchURL, method, path, body)
+		must(t, err)
+		return status, data
+	}
+	for deadline, attempt := time.Now().Add(2*patience), 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), patience/4)
+		nodes := currentNodes()
+		status, data, err := askNode(ctx, nodes[attempt%len(nodes)], method, path, body)
+		cancel()
+		if err == nil && status != http.StatusServiceUnavailable {
+			return status, data
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s %s: no node answers; the last one said %d %s %v", method, path, status, data, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func askNode(ctx context.Context, node, method, path, body string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, node+path, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	must(t, err)
+	resp, err := web.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
-	must(t, err)
-	return resp.StatusCode, data
+	return resp.StatusCode, data, err
 }
 
 type document struct {
@@ -580,14 +671,25 @@ type document struct {
 // documents returns everything in an index or alias, by id.
 func documents(t *testing.T, name string) map[int64]document {
 	t.Helper()
-	if status, body := request(t, http.MethodPost, "/"+name+"/_refresh", ""); status != http.StatusOK {
+	return documentsFrom(t, name, "")
+}
+
+// documentsFrom reads the copies that the search parameters allow.
+func documentsFrom(t *testing.T, name, parameters string) map[int64]document {
+	t.Helper()
+	var refreshed struct {
+		Shards struct{ Failed int } `json:"_shards"`
+	}
+	status, body := request(t, http.MethodPost, "/"+name+"/_refresh", "")
+	must(t, json.Unmarshal(body, &refreshed))
+	if status != http.StatusOK || refreshed.Shards.Failed != 0 {
 		t.Fatalf("refresh %s: %d %s", name, status, body)
 	}
 	docs := map[int64]document{}
 	const size = 1000
 	after := ""
 	for {
-		status, body := request(t, http.MethodPost, "/"+name+"/_search",
+		status, body := request(t, http.MethodPost, "/"+name+"/_search?allow_partial_search_results=false"+parameters,
 			fmt.Sprintf(`{"size":%d,"sort":[{"id":"asc"}],"version":true,"seq_no_primary_term":true%s}`, size, after))
 		if status != http.StatusOK {
 			t.Fatalf("search %s: %d %s", name, status, body)
@@ -622,6 +724,9 @@ func documents(t *testing.T, name string) map[int64]document {
 // use the indexer's own code.
 func compareWithPostgres(t *testing.T, alias string) error {
 	t.Helper()
+	if status, _ := request(t, http.MethodGet, "/_alias/"+alias, ""); status == http.StatusNotFound {
+		return errors.New("there is no alias yet, the indexer creates it when it starts")
+	}
 	docs := documents(t, alias)
 	rows, err := db.Query(t.Context(), `
 		SELECT id, sku, p.name, p.description, category, brand, price::text, currency,
@@ -764,7 +869,8 @@ func waitConverged(t *testing.T, tg target) {
 // removed when the test ends.
 type load struct {
 	cancel  context.CancelFunc
-	outages bool     // go on after an error, because Postgres itself may go away
+	outages bool // go on after an error, because Postgres itself may go away
+	size    loadSize
 	fanout  *process // passes the renames on, if the load has one of its own
 	codes   []string // of the categories, and also of the brands
 	wg      sync.WaitGroup
@@ -775,19 +881,37 @@ type load struct {
 	err     error
 }
 
-func startLoad(t *testing.T) *load { return newLoad(t, false, false) }
+// loadSize limits what a load does to the change topic, which keeps everything.
+type loadSize struct {
+	words int           // most words in a description
+	rows  int           // most products of each of the three connections
+	pause time.Duration // between two renames. Each makes an event for every fourth product
+}
+
+func startLoad(t *testing.T) *load { return newLoad(t, false, false, usualLoad) }
+
+var (
+	usualLoad = loadSize{words: 1000, rows: 1000, pause: 200 * time.Millisecond}
+
+	// The fault tests last long, and a huge change topic slows down every later test
+	// that reads all of it.
+	longLoad = loadSize{words: 1000, rows: 1000, pause: time.Second}
+
+	// The topic of the cluster is on one disk three times.
+	clusterLoad = loadSize{words: 100, rows: 500, pause: 3 * time.Second}
+)
 
 // startRenamingLoad returns a load that also changes the details of its categories
 // and brands. It needs a fanout.
-func startRenamingLoad(t *testing.T) *load { return newLoad(t, true, false) }
+func startRenamingLoad(t *testing.T) *load { return newLoad(t, true, false, usualLoad) }
 
 // startToughLoad returns a renaming load that goes on after Postgres was away.
-func startToughLoad(t *testing.T) *load { return newLoad(t, true, true) }
+func startToughLoad(t *testing.T, size loadSize) *load { return newLoad(t, true, true, size) }
 
-func newLoad(t *testing.T, renames, outages bool) *load {
+func newLoad(t *testing.T, renames, outages bool, size loadSize) *load {
 	ctx, cancel := context.WithCancel(t.Context())
 	prefix := uniqueName("IT")
-	l := &load{cancel: cancel, outages: outages}
+	l := &load{cancel: cancel, outages: outages, size: size}
 	for i := range 4 {
 		l.codes = append(l.codes, fmt.Sprintf("%s-%d", prefix, i))
 	}
@@ -829,12 +953,6 @@ func newLoad(t *testing.T, renames, outages bool) *load {
 
 // rename changes the details of one category or brand after another.
 func (l *load) rename(ctx context.Context, r *rand.Rand) error {
-	// Each makes an event for every fourth product. The fault tests last long, and a
-	// huge change topic slows down every later test that reads all of it.
-	pause := 200 * time.Millisecond
-	if l.outages {
-		pause = time.Second
-	}
 	for n := 0; ctx.Err() == nil; n++ {
 		table := []string{"categories", "brands"}[r.IntN(2)]
 		change := []string{
@@ -852,7 +970,7 @@ func (l *load) rename(ctx context.Context, r *rand.Rand) error {
 			l.renames++
 			l.mu.Unlock()
 		}
-		time.Sleep(pause)
+		time.Sleep(l.size.pause)
 	}
 	return nil
 }
@@ -888,7 +1006,7 @@ func (l *load) run(ctx context.Context, prefix string, r *rand.Rand) error {
 
 	for n := 0; ctx.Err() == nil; n++ {
 		values := func(id int64) []any {
-			return []any{id, fmt.Sprintf("%s-%d", prefix, id), fmt.Sprintf("Näme <%d>", n), strings.Repeat("text ", r.IntN(1000)),
+			return []any{id, fmt.Sprintf("%s-%d", prefix, id), fmt.Sprintf("Näme <%d>", n), strings.Repeat("text ", r.IntN(l.size.words)),
 				prices[r.IntN(len(prices))], r.IntN(1000), attributes[r.IntN(len(attributes))], code(), code()}
 		}
 		// A started change always finishes, so live and deleted stay correct.
@@ -899,7 +1017,7 @@ func (l *load) run(ctx context.Context, prefix string, r *rand.Rand) error {
 			}
 			op := r.IntN(10)
 			switch {
-			case op < 4 && len(live) < 1000 || len(live) < 5: // or a long test would give fanout more and more to do
+			case op < 4 && len(live) < l.size.rows || len(live) < 5: // or a long test would give fanout more and more to do
 				next += 2
 				live = append(live, next)
 				return exec(insert, values(next)...)

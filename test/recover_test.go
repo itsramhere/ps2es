@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os/exec"
 	"reflect"
@@ -42,13 +43,21 @@ func cdcState(t *testing.T) cdc {
 	t.Helper()
 	about := func(path string, answer any) {
 		t.Helper()
-		resp, err := http.Get(connectorURL + path)
-		must(t, err)
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("%s: %s", path, resp.Status)
-		}
-		must(t, json.NewDecoder(resp.Body).Decode(answer))
+		// For some milliseconds after a connector stops or starts, Connect refuses to answer.
+		eventually(t, "Connect answers "+path, func() error {
+			resp, err := web.Get(connectorURL + path)
+			must(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			must(t, err)
+			if bytes.Contains(body, []byte("a rebalance is expected")) {
+				return fmt.Errorf("%s: %s", resp.Status, body)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: %s %s", path, resp.Status, body)
+			}
+			return json.Unmarshal(body, answer)
+		})
 	}
 	var status struct {
 		Connector struct{ State string }
@@ -290,7 +299,8 @@ func TestRecoveryKilledRepeatedly(t *testing.T) {
 		go func() { ended <- cmd.Wait() }()
 		kill := func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) } // fails if it has ended
 		t.Cleanup(kill)
-		eventually(t, point.name, func() error {
+		// The script takes most of a minute to go through the topics first.
+		within(t, 3*time.Minute, point.name, func() error {
 			for range 50 { // the steps follow each other quickly
 				select {
 				case err := <-ended:

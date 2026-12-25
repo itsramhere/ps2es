@@ -275,7 +275,7 @@ func TestReconcile(t *testing.T) {
 		before := c.snapshot(renamed)
 		refuse := func(why string, flags ...string) {
 			t.Helper()
-			v := reconcile(t, tg, append(flags, "-repair", "-settle-timeout", "3s")...)
+			v := reconcile(t, tg, append(flags, "-repair", "-settle-timeout", "10s")...)
 			if v.code != undetermined || !strings.Contains(v.output, why) {
 				t.Errorf("exit code %d, want %d and a message about %s", v.code, undetermined, why)
 			}
@@ -319,7 +319,7 @@ func TestReconcile(t *testing.T) {
 		category.rename("new")
 		waitKeys(t, end, fmt.Sprintf(`{"code":%q}`, category.code))
 		before := c.snapshot(category.products...)
-		v := reconcile(t, tg, "-repair", "-settle-timeout", "3s")
+		v := reconcile(t, tg, "-repair", "-settle-timeout", "10s")
 		if v.code != undetermined || !strings.Contains(v.output, "is fanout running?") {
 			t.Errorf("exit code %d, want %d and a message about fanout", v.code, undetermined)
 		}
@@ -428,7 +428,7 @@ func TestRepairWaitsWhileSlotIsFull(t *testing.T) {
 			t.Errorf("the repair touched a row although the slot was full:\n%.2000v\n%.2000v", before, after)
 		}
 	}
-	v := reconcile(t, tg, "-repair", "-slot", slot, "-settle-timeout", "3s")
+	v := reconcile(t, tg, "-repair", "-slot", slot, "-settle-timeout", "10s")
 	if v.code != undetermined || !strings.Contains(v.output, "room in replication slot "+slot) {
 		t.Errorf("exit code %d, want %d and a message about the slot", v.code, undetermined)
 	}
