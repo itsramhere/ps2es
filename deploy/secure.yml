@@ -122,8 +122,9 @@ services:
     environment: *elasticsearch
     volumes:
       - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/certs, read_only: true, volume: { subpath: elasticsearch } }
-      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users, read_only: true, volume: { subpath: elasticsearch/users } }
-      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users_roles, read_only: true, volume: { subpath: elasticsearch/users_roles } }
+      # Without nocopy, Docker 28 cannot create the container again once these files exist.
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users, read_only: true, volume: { subpath: elasticsearch/users, nocopy: true } }
+      - { type: volume, source: secrets, target: /usr/share/elasticsearch/config/users_roles, read_only: true, volume: { subpath: elasticsearch/users_roles, nocopy: true } }
       - ./elasticsearch-roles.yml:/usr/share/elasticsearch/config/roles.yml:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-K", "config/certs/curlrc", "https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s"]
