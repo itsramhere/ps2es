@@ -56,7 +56,7 @@ else
     { read -r BACKUP && read -r TARGET || true; } <<<"$chosen"
     ASKED=$TIME ID=$(date -u +%Y%m%dt%H%M%Sz) DONE=0
     cat <<TEXT
-This replaces the database by its state ${TARGET:+at $TARGET}${TARGET:-at the end of the archived log}.
+This replaces the database by its state at ${TARGET:-the end of the archived log}.
 It starts from the backup $BACKUP.
 Later changes are gone from the tables. The present data stays in the volume, in a directory of its own.
 Stop whatever writes to the database first.
