@@ -78,7 +78,7 @@ migrations/          Postgres schema, applied when the database is first created
 test/                tests against the stack (build tags "smoke", "integration", "faults",
                      "cluster", "apps", "restore", "upgrade") and the benchmarks ("bench")
 benchmarks/          raw results behind the tables in BENCHMARKS.md
-assets/              the demo in README.md
+assets/              the GIFs in README.md
 Dockerfile           the images of the programs and of the backup
 ```
 
